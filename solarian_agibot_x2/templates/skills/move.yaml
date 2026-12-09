@@ -1,0 +1,47 @@
+# MoveSkill poses for the X2 Ultra: pose name -> module -> joint target.
+#
+# A pose is the skill's vocabulary, so it lives here, not in the modules.
+# Joint values are normalized [-100, 100] over each joint's limits in the X2
+# model; tools/build_models.py's models are the reference, and the left arm's
+# values mirror the right's. A pose's description is what the agent's planner
+# reads when it picks one.
+#
+# Bind MoveSkill with {"arm": "right_arm"}, {"arm": "left_arm"} or
+# {"arm": "head"}; each lists the poses that name its module.
+
+frequency: 10
+max_delta_m: 0.10
+
+poses:
+    rest:
+        description: Arms relaxed at the sides.
+        right_arm: {shoulder_pitch: 20.5, shoulder_roll: 88.3, shoulder_yaw: 0.0, elbow: 70.3, wrist_yaw: 0.0, wrist_pitch: 0.0, wrist_roll: -35.2}
+        left_arm: {shoulder_pitch: 20.5, shoulder_roll: -88.3, shoulder_yaw: 0.0, elbow: 70.3, wrist_yaw: 0.0, wrist_pitch: 0.0, wrist_roll: 35.2}
+    hand_up:
+        description: Hand raised beside the head, palm out, as if to say hello.
+        right_arm: {shoulder_pitch: 20.5, shoulder_roll: 12.4, shoulder_yaw: -61.4, elbow: -27.3, wrist_yaw: 0.0, wrist_pitch: 0.0, wrist_roll: -35.2}
+        left_arm: {shoulder_pitch: 20.5, shoulder_roll: -12.4, shoulder_yaw: 61.4, elbow: -27.3, wrist_yaw: 0.0, wrist_pitch: 0.0, wrist_roll: 35.2}
+    present:
+        description: Forearm forward and open, as when offering or presenting something.
+        right_arm: {shoulder_pitch: -3.0, shoulder_roll: 80.0, shoulder_yaw: 0.0, elbow: -1.9, wrist_yaw: 0.0, wrist_pitch: 0.0, wrist_roll: -35.2}
+        left_arm: {shoulder_pitch: -3.0, shoulder_roll: -80.0, shoulder_yaw: 0.0, elbow: -1.9, wrist_yaw: 0.0, wrist_pitch: 0.0, wrist_roll: 35.2}
+    point_forward:
+        description: Arm straight out in front, pointing ahead.
+        right_arm: {shoulder_pitch: -38.2, shoulder_roll: 96.1, shoulder_yaw: 0.0, elbow: 100.0, wrist_yaw: 0.0, wrist_pitch: 0.0, wrist_roll: -35.2}
+        left_arm: {shoulder_pitch: -38.2, shoulder_roll: -96.1, shoulder_yaw: 0.0, elbow: 100.0, wrist_yaw: 0.0, wrist_pitch: 0.0, wrist_roll: 35.2}
+    raise_arm:
+        description: Arm raised straight up, as when asking for attention.
+        right_arm: {shoulder_pitch: -92.9, shoulder_roll: 89.6, shoulder_yaw: 0.0, elbow: 100.0, wrist_yaw: 0.0, wrist_pitch: 0.0, wrist_roll: -35.2}
+        left_arm: {shoulder_pitch: -92.9, shoulder_roll: -89.6, shoulder_yaw: 0.0, elbow: 100.0, wrist_yaw: 0.0, wrist_pitch: 0.0, wrist_roll: 35.2}
+    center:
+        description: Head straight ahead.
+        head: {yaw: 0.0, pitch: -9.8}
+    look_down:
+        description: Looking down at a table or at something held out.
+        head: {yaw: 0.0, pitch: 68.8}
+    look_left:
+        description: Looking to the robot's left.
+        head: {yaw: 81.9, pitch: -9.8}
+    look_right:
+        description: Looking to the robot's right.
+        head: {yaw: -81.9, pitch: -9.8}

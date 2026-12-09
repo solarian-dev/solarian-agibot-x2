@@ -1,0 +1,83 @@
+<mujoco model="x2_ultra_left_arm">
+  <compiler angle="radian" eulerseq="XYZ" meshdir="meshes/" autolimits="true" />
+  <option timestep="0.001" />
+  <default>
+    <default class="x2">
+      <site rgba="1 0 0 1" size="0.01" group="5" />
+      <joint damping="0.0" armature="0.03" frictionloss="0.3" />
+      <default class="visual">
+        <geom group="2" type="mesh" contype="0" conaffinity="0" density="0" />
+      </default>
+      <default class="collision">
+        <geom group="3" type="mesh" contype="2" conaffinity="1" />
+      </default>
+      <default class="foot">
+        <geom group="3" type="sphere" size="0.005" />
+      </default>
+    </default>
+  </default>
+  <asset>
+    <mesh name="left_shoulder_pitch_link" file="left_shoulder_pitch_link.stl" />
+    <mesh name="left_shoulder_roll_link" file="left_shoulder_roll_link.stl" />
+    <mesh name="left_shoulder_yaw_link" file="left_shoulder_yaw_link.stl" />
+    <mesh name="left_elbow_link" file="left_elbow_link.stl" />
+    <mesh name="left_wrist_yaw_link" file="left_wrist_yaw_link.stl" />
+    <mesh name="left_wrist_pitch_link" file="left_wrist_pitch_link.stl" />
+    <mesh name="left_wrist_roll_link" file="left_wrist_roll_link.stl" />
+  </asset>
+  <worldbody>
+    <site name="mount" pos="0 0 0" group="5" />
+    <body name="left_shoulder_pitch_link" pos="0.00300071 0.142914 0.241719" quat="0.994522 0.104532 0 0" childclass="x2">
+      <inertial pos="0.003548 0.0494 8e-05" quat="0.694412 0.719192 0.020141 0.0122223" mass="0.927" diaginertia="0.000871964 0.000749729 0.000711245" />
+      <joint name="shoulder_pitch" pos="0 0 0" axis="0 1 0" range="-3.080506 2.033309" actuatorfrcrange="-60 60" />
+      <geom class="visual" type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="left_shoulder_pitch_link" />
+      <geom class="collision" size="0.045 0.0275" pos="0 0.05 0" quat="0.707035 0 0.707179 0" type="cylinder" rgba="1 1 1 1" />
+      <body name="left_shoulder_roll_link" pos="-0.000241276 0.0495 3.91202e-05">
+        <inertial pos="0.000477 -8e-05 -0.074297" quat="0.706724 0.00609769 0.0019316 0.70746" mass="0.741" diaginertia="0.0013841 0.0012445 0.000607529" />
+        <joint name="shoulder_roll" pos="0 0 0" axis="1 0 0" range="-0.061087 3.045600" actuatorfrcrange="-60 60" />
+        <geom class="visual" type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="left_shoulder_roll_link" />
+        <geom class="collision" size="0.045 0.0175" pos="0 0 -0.07" type="cylinder" rgba="1 1 1 1" />
+        <body name="left_shoulder_yaw_link" pos="0.000500096 0 -0.121">
+          <inertial pos="0.00999 0.000158 -0.068719" quat="0.991609 0.000206596 0.128072 -0.0175711" mass="0.703" diaginertia="0.000962272 0.000935543 0.000434504" />
+          <joint name="shoulder_yaw" pos="0 0 0" axis="0 0 1" range="-2.556907 2.556907" actuatorfrcrange="-36 36" />
+          <geom class="visual" type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="left_shoulder_yaw_link" />
+          <geom class="collision" size="0.045 0.0175" pos="0 0 -0.004" type="cylinder" rgba="1 1 1 1" />
+          <geom class="collision" size="0.035 0.01" pos="-0.006 0 -0.04" type="cylinder" rgba="1 1 1 1" />
+          <body name="left_elbow_link" pos="0.0140001 0 -0.08295">
+            <inertial pos="-0.013432 0.004292 -0.079307" quat="0.914062 0.127227 -0.0757399 0.37758" mass="0.675" diaginertia="0.000899254 0.000847639 0.000392754" />
+            <joint name="elbow" pos="0 0 0" axis="0 1 0" range="-2.356194 0.000000" actuatorfrcrange="-36 36" />
+            <geom class="visual" type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="left_elbow_link" />
+            <geom class="collision" type="mesh" rgba="1 1 1 1" mesh="left_elbow_link" />
+            <body name="left_wrist_yaw_link" pos="-0.0139998 -9.75488e-05 -0.120494">
+              <inertial pos="-0.000108 0.000246 -0.029678" quat="0.452468 0.891466 -0.0217996 0.00930441" mass="0.37" diaginertia="0.000276834 0.000221596 0.000210918" />
+              <joint name="wrist_yaw" pos="0 0 0" axis="0 0 1" range="-2.556907 2.556907" actuatorfrcrange="-36 36" />
+              <geom class="visual" type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="left_wrist_yaw_link" />
+              <geom class="collision" size="0.04 0.015" pos="0 0 -0.02" type="cylinder" rgba="1 1 1 1" />
+              <body name="left_wrist_pitch_link" pos="0 0 -0.0823">
+                <inertial pos="0.001315 0.003384 0.003394" quat="0.705403 0.293454 -0.200361 0.613309" mass="0.344" diaginertia="0.000241886 0.000193155 0.000170637" />
+                <joint name="wrist_pitch" pos="0 0 0" axis="0 1 0" range="-0.523599 0.523599" actuatorfrcrange="-6 6" />
+                <geom class="visual" type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="left_wrist_pitch_link" />
+                <body name="left_wrist_roll_link">
+                  <inertial pos="0.003017 -0.001392 -0.086394" quat="0.629184 0.0340383 0.0149317 0.776367" mass="0.338" diaginertia="0.000892625 0.000750874 0.000240898" />
+                  <joint name="wrist_roll" pos="0 0 0" axis="1 0 0" range="-1.509710 0.724312" actuatorfrcrange="-6 6" />
+                  <geom class="visual" type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="left_wrist_roll_link" />
+                  <geom class="collision" type="mesh" rgba="1 1 1 1" mesh="left_wrist_roll_link" />
+                  <site name="flange" pos="0 0 0" group="5" />
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="shoulder_pitch" joint="shoulder_pitch" kp="300" kv="15" forcerange="-60 60" inheritrange="1" />
+    <position name="shoulder_roll" joint="shoulder_roll" kp="300" kv="15" forcerange="-60 60" inheritrange="1" />
+    <position name="shoulder_yaw" joint="shoulder_yaw" kp="180" kv="9" forcerange="-36 36" inheritrange="1" />
+    <position name="elbow" joint="elbow" kp="180" kv="9" forcerange="-36 36" inheritrange="1" />
+    <position name="wrist_yaw" joint="wrist_yaw" kp="180" kv="9" forcerange="-36 36" inheritrange="1" />
+    <position name="wrist_pitch" joint="wrist_pitch" kp="30" kv="1.5" forcerange="-6 6" inheritrange="1" />
+    <position name="wrist_roll" joint="wrist_roll" kp="30" kv="1.5" forcerange="-6 6" inheritrange="1" />
+  </actuator>
+</mujoco>

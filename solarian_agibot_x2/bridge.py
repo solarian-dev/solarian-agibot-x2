@@ -1,0 +1,391 @@
+"""The robot process's one link to the X2's motion controller.
+
+The X2 takes both arms and the head in one message, and the modules that
+command them are separate. So every X2 bus in the robot process attaches to
+one bridge, which:
+
+- publishes the arms' and head's targets together at 50 Hz, low-passed and
+  rate-limited behind each module's own limits, starting from where the
+  joints are;
+- streams the walking twist while there is one, and zeros for a second after,
+  so the controller hears the stop;
+- keeps the robot in the motion mode the commands need. The head only takes
+  commands in ``HEAD_ONLY`` and the arms only in ``UPPERBODY_REMOTE_SPLIT``,
+  and walking asks for stable stand. A group asks for its mode when its
+  module gives it a new target, not while it holds an old one, so an arm
+  left raised before a walk does not pull the robot back out of walking;
+- reports the base's pose by integrating the twist it sent, since the SDK
+  publishes no odometry for the walking controller.
+
+The modules therefore run as threads of the robot process; a second process
+attaching to the robot is refused.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import logging
+import math
+import os
+import threading
+import time
+
+import numpy as np
+
+from solarian_agibot_x2.transport import (
+    HEAD_ONLY,
+    LOCOMOTION,
+    MODE_REJECTIONS,
+    STAND,
+    UPPER_BODY,
+    JointState,
+    X2Transport,
+    make_transport,
+)
+
+logger = logging.getLogger(__name__)
+
+#: Actuator ids. 0-13 index the SDK's arm array (left first), 14-15 its head
+#: array, and 16-18 are the base's x, y and yaw.
+GROUP_IDS = {
+    "left_arm": range(0, 7),
+    "right_arm": range(7, 14),
+    "head": range(14, 16),
+}
+BASE_IDS = range(16, 19)
+
+SOURCE = "solarian"
+SOURCE_PRIORITY = 40
+SOURCE_TIMEOUT_MS = 1000
+PERIOD_S = 0.02
+#: rad/s a published target may move, whatever the modules ask.
+MAX_JOINT_SPEED = 2.0
+#: s, the time constant of the low-pass on published targets.
+SMOOTHING_S = 0.04
+#: rad a target must change by for its group to ask for its mode.
+MOVE_RAD = 1e-4
+#: s since the arms last moved during which they keep the robot in
+#: upper-body mode against the head asking for head-only.
+ARMS_BUSY_S = 5.0
+#: s a twist lasts without a new one. The SDK zeroes its own after 0.2 s.
+TWIST_TIMEOUT_S = 0.3
+#: s zeros keep streaming after the twist stops.
+STOP_STREAM_S = 1.0
+#: s a joint state may age before a read fails.
+STATE_MAX_AGE_S = 0.5
+#: s between requests for the same mode, and between reads of the mode.
+MODE_RETRY_S = 2.0
+MODE_READ_S = 1.0
+#: The modes the bridge switches between on its own. From any other (lying,
+#: hanging, damping, position stand) a person stands the robot up first.
+AUTO_MODES = {STAND, LOCOMOTION, UPPER_BODY, HEAD_ONLY}
+WALKING_MODES = {STAND, LOCOMOTION}
+#: Agibot's docs say motion control keeps walking in upper-body mode; until
+#: that is seen in their sim, walking asks for stable stand.
+WALKS_IN_UPPER_BODY_MODE = False
+
+_SERVED_BY = {"left_arm": UPPER_BODY, "right_arm": UPPER_BODY, "head": HEAD_ONLY}
+_LOCK_PATH = "/tmp/solarian-x2-bridge.lock"
+
+
+class X2Bridge:
+    def __init__(self, transport: X2Transport):
+        self.transport = transport
+        self._lock = threading.Lock()
+        #: The motion mode in effect, as last read from the robot.
+        self.mode = ""
+        self._mode_read_at = -math.inf
+        self._mode_asked: dict[str, float] = {}
+        self._mode_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="x2-mode")
+        #: The mode switch or mode read under way, if any.
+        self.pending_mode_switch: concurrent.futures.Future | None = None
+        #: rad, by group: where its module wants it, and what was last
+        #: published for it (None until it is published).
+        self._targets: dict[str, np.ndarray | None] = dict.fromkeys(GROUP_IDS)
+        self._sent: dict[str, np.ndarray | None] = dict.fromkeys(GROUP_IDS)
+        #: Groups whose module holds them; a released group is not commanded.
+        self._held: set[str] = set()
+        #: Groups given a new target that their mode has not yet served.
+        self._moved: set[str] = set()
+        #: Moves and twists are stamped on the cycle's clock, at the next step.
+        self._moved_now: set[str] = set()
+        self._moved_at: dict[str, float] = dict.fromkeys(GROUP_IDS, -math.inf)
+        self._twist = np.zeros(3)
+        self._twist_now = False
+        self._twist_at = -math.inf
+        self._streaming_until = -math.inf
+        #: The base's x, y (m) and yaw (rad), integrated from the twist sent.
+        self.odometry = np.zeros(3)
+        self._stepped_at: float | None = None
+        self._warned_at: dict[str, float] = {}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    # ---- lifecycle -----------------------------------------------------------
+    def open(self, run: bool = True) -> None:
+        """Connect; with ``run``, start publishing at 50 Hz on a thread of its own."""
+        self.transport.open(SOURCE, SOURCE_PRIORITY, SOURCE_TIMEOUT_MS)
+        self.mode = self.transport.mode()
+        logger.info("X2 connected, in %s", self.mode)
+        if run:
+            self._thread = threading.Thread(target=self._run, name="x2-bridge", daemon=True)
+            self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        if self._streaming_until > -math.inf:
+            self.transport.send_velocity(SOURCE, 0.0, 0.0, 0.0)
+        self._mode_pool.shutdown(wait=True)
+        self.transport.close()
+
+    def _run(self) -> None:
+        next_at = time.monotonic()
+        while not self._stop.is_set():
+            try:
+                self.step(time.monotonic())
+            except Exception:  # noqa: BLE001 - one bad cycle must not end the stream
+                logger.exception("X2 bridge cycle failed")
+            next_at += PERIOD_S
+            self._stop.wait(max(0.0, next_at - time.monotonic()))
+
+    # ---- what the buses call ------------------------------------------------
+    def hold(self, group: str) -> None:
+        """Take ``group`` under command, from where it stands."""
+        with self._lock:
+            self._held.add(group)
+
+    def release(self, group: str) -> None:
+        """Stop commanding ``group``; the motion controller keeps it."""
+        with self._lock:
+            self._held.discard(group)
+            self._targets[group] = None
+            self._sent[group] = None
+            self._moved.discard(group)
+
+    def set_targets(self, group: str, targets: dict[int, float]) -> None:
+        """Joint targets in radians, by index within the group."""
+        measured = self.positions(group)
+        with self._lock:
+            current = measured if self._targets[group] is None else self._targets[group]
+            new = current.copy()
+            for index, value in targets.items():
+                new[index] = value
+            if np.max(np.abs(new - current)) > MOVE_RAD:
+                self._moved.add(group)
+                self._moved_now.add(group)
+            self._targets[group] = new
+
+    def set_twist(self, forward: float, lateral: float, angular: float) -> None:
+        with self._lock:
+            self._twist = np.array([forward, lateral, angular], dtype=float)
+            self._twist_now = True
+
+    def positions(self, group: str) -> np.ndarray:
+        return self._state(group).positions[list(self._slice(group))]
+
+    def velocities(self, group: str) -> np.ndarray:
+        return self._state(group).velocities[list(self._slice(group))]
+
+    def _state(self, group: str) -> JointState:
+        state = self.transport.head_state() if group == "head" else self.transport.arm_state()
+        if state is None:
+            raise ConnectionError(f"no joint state from the X2's {group} yet")
+        age = time.monotonic() - state.at
+        if age > STATE_MAX_AGE_S:
+            raise ConnectionError(f"the X2's {group} joint state is {age:.1f} s old")
+        return state
+
+    @staticmethod
+    def _slice(group: str) -> range:
+        return range(0, 2) if group == "head" else GROUP_IDS[group]
+
+    # ---- the cycle ----------------------------------------------------------
+    def step(self, now: float) -> None:
+        """One cycle: keep the mode, publish the upper body and the twist."""
+        dt = 0.0 if self._stepped_at is None else min(now - self._stepped_at, 2 * PERIOD_S)
+        self._stepped_at = now
+        arms, head = self.transport.arm_state(), self.transport.head_state()
+        with self._lock:
+            for group in self._moved_now:
+                self._moved_at[group] = now
+            self._moved_now.clear()
+            if self._twist_now:
+                self._twist_at, self._twist_now = now, False
+            twist = self._twist if now - self._twist_at <= TWIST_TIMEOUT_S else np.zeros(3)
+            walking = bool(np.any(twist))
+            wanted = self._wanted_mode(now, walking)
+            upper_body = self._upper_body(arms, head, dt)
+            if walking:
+                self._streaming_until = now + STOP_STREAM_S
+            stream = now <= self._streaming_until
+            if stream and not self._walks_in(self.mode):
+                twist = np.zeros(3)
+            if stream:
+                self._integrate(twist, dt)
+        pending = self.pending_mode_switch
+        idle = pending is None or pending.done()
+        if wanted is not None:
+            self._request_mode(wanted, now)
+        elif now - self._mode_read_at > MODE_READ_S and idle:
+            self._mode_read_at = now
+            self.pending_mode_switch = self._mode_pool.submit(self._read_mode)
+        if upper_body is not None:
+            self.transport.send_upper_body(SOURCE, *upper_body)
+        if stream:
+            self.transport.send_velocity(SOURCE, *twist)
+
+    def _walks_in(self, mode: str) -> bool:
+        return mode in WALKING_MODES or (mode == UPPER_BODY and WALKS_IN_UPPER_BODY_MODE)
+
+    def _wanted_mode(self, now: float, walking: bool) -> str | None:
+        mode = self.mode
+        if mode not in AUTO_MODES:
+            if walking or self._moved:
+                self._warn("mode", f"The X2 is in {mode}; stand it up with its remote or app before Solarian moves it.")
+            return None
+        if walking:
+            return None if self._walks_in(mode) else STAND
+        arms_moved = bool(self._moved & {"left_arm", "right_arm"})
+        if arms_moved and mode != UPPER_BODY:
+            return UPPER_BODY
+        if "head" in self._moved and mode != HEAD_ONLY:
+            arms_busy = now - max(self._moved_at["left_arm"], self._moved_at["right_arm"]) < ARMS_BUSY_S
+            if mode == UPPER_BODY and arms_busy:
+                self._warn("head", "The X2 takes no head commands while its arms are under command; the head waits.")
+                return None
+            return HEAD_ONLY
+        return None
+
+    def _upper_body(
+        self, arms: JointState | None, head: JointState | None, dt: float,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """The head and arm targets to publish, or None when no group is under command."""
+        if arms is None or head is None:
+            return None
+        out = {"head": head.positions[:2].copy(), "arms": arms.positions[:14].copy()}
+        commanded = False
+        for group, indices in GROUP_IDS.items():
+            target = self._targets[group]
+            if _SERVED_BY[group] != self.mode or group not in self._held or target is None:
+                self._sent[group] = None
+                continue
+            self._moved.discard(group)
+            measured = head.positions[:2] if group == "head" else arms.positions[list(indices)]
+            sent = measured if self._sent[group] is None else self._sent[group]
+            step = (target - sent) * (dt / (SMOOTHING_S + dt) if dt else 0.0)
+            limit = MAX_JOINT_SPEED * dt
+            sent = sent + np.clip(step, -limit, limit)
+            self._sent[group] = sent
+            if group == "head":
+                out["head"] = sent
+            else:
+                out["arms"][list(indices)] = sent
+            commanded = True
+        return (out["head"], out["arms"]) if commanded else None
+
+    def _integrate(self, twist: np.ndarray, dt: float) -> None:
+        x, y, yaw = self.odometry
+        forward, lateral, angular = twist
+        c, s = math.cos(yaw), math.sin(yaw)
+        self.odometry = np.array([
+            x + (c * forward - s * lateral) * dt,
+            y + (s * forward + c * lateral) * dt,
+            yaw + angular * dt,
+        ])
+
+    # ---- mode -----------------------------------------------------------------
+    def _request_mode(self, mode: str, now: float) -> None:
+        pending = self.pending_mode_switch
+        if pending is not None and not pending.done():
+            return
+        if now - self._mode_asked.get(mode, -math.inf) < MODE_RETRY_S:
+            return
+        self._mode_asked[mode] = now
+        self.pending_mode_switch = self._mode_pool.submit(self._switch_mode, mode)
+
+    def _switch_mode(self, mode: str) -> None:
+        current = self.mode
+        logger.info("X2: %s -> %s", current, mode)
+        code = self.transport.set_mode(mode, SOURCE)
+        # A mode with no path from the current one may have one from stable stand.
+        if code == 10 and current != STAND and self.transport.set_mode(STAND, SOURCE) == 0:
+            code = self.transport.set_mode(mode, SOURCE)
+        if code:
+            logger.warning("X2 refused %s: %s (code %d)", mode, MODE_REJECTIONS.get(code, "see the SDK docs"), code)
+        self._read_mode()
+
+    def _read_mode(self) -> None:
+        mode = self.transport.mode()
+        with self._lock:
+            if mode != self.mode:
+                logger.info("X2 now in %s", mode)
+            self.mode = mode
+
+    def _warn(self, key: str, message: str) -> None:
+        now = time.monotonic()
+        if now - self._warned_at.get(key, -math.inf) > 10.0:
+            self._warned_at[key] = now
+            logger.warning(message)
+
+
+_registry_lock = threading.Lock()
+_bridges: dict[str, tuple[X2Bridge, int]] = {}
+_process_lock_fd: int | None = None
+
+
+def attach(transport_name: str) -> X2Bridge:
+    """This process's bridge over ``transport_name``, opened on first use."""
+    global _process_lock_fd
+    with _registry_lock:
+        if transport_name in _bridges:
+            bridge, users = _bridges[transport_name]
+            _bridges[transport_name] = (bridge, users + 1)
+            return bridge
+        if transport_name == "ros2":
+            _process_lock_fd = _lock_robot()
+        bridge = X2Bridge(make_transport(transport_name))
+        try:
+            bridge.open()
+        except Exception:
+            _unlock_robot()
+            raise
+        _bridges[transport_name] = (bridge, 1)
+        return bridge
+
+
+def detach(transport_name: str) -> None:
+    with _registry_lock:
+        bridge, users = _bridges[transport_name]
+        if users > 1:
+            _bridges[transport_name] = (bridge, users - 1)
+            return
+        del _bridges[transport_name]
+        bridge.close()
+        if transport_name == "ros2":
+            _unlock_robot()
+
+
+def _lock_robot() -> int:
+    import fcntl
+
+    fd = os.open(_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise RuntimeError(
+            "Another process already commands the X2. Its arms and head share one "
+            "command, so the X2 modules run as threads of the robot process: remove "
+            "any `execution: process` from their conf/modules/*.yaml, and stop any "
+            "other Solarian robot running on this computer."
+        ) from None
+    return fd
+
+
+def _unlock_robot() -> None:
+    global _process_lock_fd
+    if _process_lock_fd is not None:
+        os.close(_process_lock_fd)
+        _process_lock_fd = None

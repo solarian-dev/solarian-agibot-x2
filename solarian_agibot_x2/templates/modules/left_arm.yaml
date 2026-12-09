@@ -1,0 +1,51 @@
+# Default configuration for X2LeftArmModule.
+#
+# solarian install copies this to conf/modules/left_arm.yaml; keep the name
+# the Robot gives the attribute.
+#
+# Every X2 module has a port of its own, all reaching the one bridge to the
+# robot's SDK: `<transport>:<module>`, where transport is `ros2` on the robot
+# and `fake` to try the hardware path without one. The sim ignores it.
+actuator_port: ${oc.select:deployment.x2_transport,ros2}:left_arm
+frequency: 50
+interpolator_type: pose
+# Cartesian [m/s, rad/s] and [m/s^2, rad/s^2]; joint rad/s and rad/s^2.
+# Gentle: these arms move near people.
+max_speed: [0.3, 1.0]
+max_accel: [0.6, 2.0]
+max_joint_speed: 1.5
+max_joint_accel: 3.0
+
+# Normalized [-100, 100] maps onto each joint's limits in the X2 model, in
+# radians; there is nothing to calibrate. id is the joint's index in the SDK's
+# arm array (left arm 0-6, right arm 7-13). sim_joint is the joint in the
+# composed scene, under the arm's attach prefix.
+actuators:
+    shoulder_pitch:
+        id: 0
+        port: ${actuator_port}
+        sim_joint: "left/shoulder_pitch"
+    shoulder_roll:
+        id: 1
+        port: ${actuator_port}
+        sim_joint: "left/shoulder_roll"
+    shoulder_yaw:
+        id: 2
+        port: ${actuator_port}
+        sim_joint: "left/shoulder_yaw"
+    elbow:
+        id: 3
+        port: ${actuator_port}
+        sim_joint: "left/elbow"
+    wrist_yaw:
+        id: 4
+        port: ${actuator_port}
+        sim_joint: "left/wrist_yaw"
+    wrist_pitch:
+        id: 5
+        port: ${actuator_port}
+        sim_joint: "left/wrist_pitch"
+    wrist_roll:
+        id: 6
+        port: ${actuator_port}
+        sim_joint: "left/wrist_roll"

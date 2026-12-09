@@ -1,0 +1,50 @@
+<mujoco model="x2_ultra_head">
+  <compiler angle="radian" eulerseq="XYZ" meshdir="meshes/" autolimits="true" />
+  <option timestep="0.001" />
+  <default>
+    <default class="x2">
+      <site rgba="1 0 0 1" size="0.01" group="5" />
+      <joint damping="0.0" armature="0.03" frictionloss="0.3" />
+      <default class="visual">
+        <geom group="2" type="mesh" contype="0" conaffinity="0" density="0" />
+      </default>
+      <default class="collision">
+        <geom group="3" type="mesh" contype="2" conaffinity="1" />
+      </default>
+      <default class="foot">
+        <geom group="3" type="sphere" size="0.005" />
+      </default>
+    </default>
+  </default>
+  <asset>
+    <mesh name="head_yaw_link" file="head_yaw_link.stl" />
+    <mesh name="head_pitch_link" file="head_pitch_link.stl" />
+    <mesh name="rgbd_head_front_link" file="rgbd_head_front_link.stl" />
+    <mesh name="stereo_head_front_link" file="stereo_head_front_link.stl" />
+    <mesh name="rgb_head_rear_link" file="rgb_head_rear_link.stl" />
+    <mesh name="rgb_head_center_link" file="rgb_head_center_link.stl" />
+  </asset>
+  <worldbody>
+    <site name="mount" pos="0 0 0" group="5" />
+    <body name="head_yaw_link" pos="0.00804394 1.43246e-05 0.310612" childclass="x2">
+      <inertial pos="-0.002923 0.018951 0.035708" quat="0.886862 0.45882 -0.0341853 0.042321" mass="0.709" diaginertia="0.00164696 0.00123431 0.000766171" />
+      <joint name="yaw" pos="0 0 0" axis="0 0 1" range="-0.488692 0.488692" actuatorfrcrange="-3.13125 3.13125" />
+      <geom class="visual" type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="head_yaw_link" />
+      <body name="head_pitch_link" pos="0 0.00274997 0.0889">
+        <inertial pos="0.004238 -0.004508 0.006974" quat="0.686402 0.180051 0.162658 0.685548" mass="1.028" diaginertia="0.0030143 0.00271662 0.00251042" />
+        <joint name="pitch" pos="0 0 0" axis="0 1 0" range="-0.401425 0.488692" actuatorfrcrange="-2 2" />
+        <geom class="visual" type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="head_pitch_link" />
+        <geom class="collision" size="0.08 0.04" pos="0 0 0.01" quat="0.707035 0.707179 0 0" type="cylinder" rgba="1 1 1 1" />
+        <geom class="visual" pos="0.0576448 -0.01375 -0.0483698" quat="0.298836 0.640856 0.640856 0.298836" type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="rgbd_head_front_link" />
+        <geom class="visual" pos="0.0663484 -0.00275 0.049997" quat="0.5 -0.5 0.5 -0.5" type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="stereo_head_front_link" />
+        <geom class="visual" pos="-0.0831038 -0.00275 0.000625013" quat="0.5 -0.5 -0.5 0.5" type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="rgb_head_rear_link" />
+        <geom class="visual" pos="0.0701816 -0.00277639 0.0430173" quat="0.472725 -0.525862 0.525862 -0.472725" type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="rgb_head_center_link" />
+        <site name="camera" pos="0.0576448 -0.01375 -0.0483698" quat="-0.5 -0.5 0.5 0.5" group="5" />
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="yaw" joint="yaw" kp="15.6562" kv="0.782813" forcerange="-3.13125 3.13125" inheritrange="1" />
+    <position name="pitch" joint="pitch" kp="10" kv="0.5" forcerange="-2 2" inheritrange="1" />
+  </actuator>
+</mujoco>

@@ -1,0 +1,126 @@
+# solarian-agibot-x2
+
+The [Agibot X2 Ultra](https://www.agibot.com/) humanoid for the Solarian
+robotics framework: both arms with IK, the head, and the walking base, in
+MuJoCo and on the robot, with its head camera, microphones and speaker.
+
+## Installation
+
+```bash
+pip install solarian-agibot-x2
+```
+
+Or from source, next to `solarian-agibot`:
+
+```bash
+pip install -e ../solarian-agibot -e .
+```
+
+## Modules
+
+| Module | Class | Components |
+| --- | --- | --- |
+| Left / right arm | `X2LeftArmModule`, `X2RightArmModule` | `shoulder_pitch`, `shoulder_roll`, `shoulder_yaw`, `elbow`, `wrist_yaw`, `wrist_pitch`, `wrist_roll`; IK axes `x` to `rz` in the torso frame |
+| Head | `X2HeadModule` | `yaw`, `pitch` |
+| Base | `X2BaseModule` | `x`, `y`, `yaw`: the planar pose in the odometry frame, commanded by a body twist |
+| Head camera | `X2CameraModule` (`solarian_agibot_x2.camera`) | `camera` |
+
+```python
+from solarian.core import Robot
+from solarian.sim import ModuleAttachment, SceneConfig
+from solarian_agibot_x2 import X2_BODY_MJCF, X2_HEAD_MJCF, X2_LEFT_ARM_MJCF, X2_RIGHT_ARM_MJCF
+from solarian_agibot_x2.module import X2BaseModule, X2HeadModule, X2LeftArmModule, X2RightArmModule
+
+
+class MyX2(Robot):
+    base = X2BaseModule()
+    left_arm = X2LeftArmModule()
+    right_arm = X2RightArmModule()
+    head = X2HeadModule()
+
+    scene = SceneConfig(
+        world_mjcf="assets/sim_scene.xml",  # must set <option integrator="implicitfast"/>
+        attachments=[
+            ModuleAttachment(module="base", mjcf=X2_BODY_MJCF, prefix="body/"),
+            ModuleAttachment(module="left_arm", mjcf=X2_LEFT_ARM_MJCF,
+                             parent_site="body/torso", child_site="mount", prefix="left/"),
+            ModuleAttachment(module="right_arm", mjcf=X2_RIGHT_ARM_MJCF,
+                             parent_site="body/torso", child_site="mount", prefix="right/"),
+            ModuleAttachment(module="head", mjcf=X2_HEAD_MJCF,
+                             parent_site="body/torso", child_site="mount", prefix="head/"),
+        ],
+    )
+```
+
+`solarian install agibot-x2` seeds the module configs and the arm and head
+poses and gestures from `solarian_agibot_x2/templates/`.
+
+## Simulation
+
+The models are split from Agibot's X2 Ultra URDF (v1.4.0) by
+`tools/build_models.py`. Each module owns its own model, mated at the torso.
+`tests/test_models.py` checks that the parts put back together match the
+vendor's robot link for link. In sim the body glides on planar joints instead
+of walking: balance and footsteps are the robot's own locomotion controller's
+job, and what Solarian commands is a velocity.
+
+The meshes and models are Agibot's, under the Mulan Permissive Software
+License v2 (`solarian_agibot_x2/assets/LICENSE-agibot-x2-model`).
+
+## Hardware
+
+On the robot, the modules talk to Agibot's SDK (AimDK X2 1.1.0), which is
+ROS 2 Humble with Agibot's `aimdk_msgs` messages. Run the robot process on
+the X2's development computer, where both are installed, with ROS sourced:
+
+```bash
+source /opt/ros/humble/setup.bash && source <aimdk>/install/setup.bash
+pip install "solarian-agibot-x2[hardware,voice]"
+solarian run-robot --deployment x2
+```
+
+Each module's port is `<transport>:<module>`. The transport comes from the
+deployment's `x2_transport`: `ros2` on the robot, `fake` for an X2 in memory
+that takes the same commands. With `fake`, the whole hardware path runs on a
+laptop with no robot and no ROS, and the camera sees black.
+
+- **One bridge per robot process.** The X2 takes both arms and the head in
+  one command, so every X2 bus in the process shares one bridge
+  (`solarian_agibot_x2.bridge`). It publishes that command at 50 Hz, low-passed
+  and limited to 2 rad/s. The modules therefore run as threads of the robot
+  process, which is their default. A second process that tries to command the
+  robot is refused.
+- **Motion modes are switched for you.** The arms move only in
+  `UPPERBODY_REMOTE_SPLIT`, the head only in `HEAD_ONLY`, and walking asks for
+  stable stand. The bridge asks for the mode the latest command needs. The
+  head waits while the arms have moved in the last 5 s. Nothing is switched
+  while the robot is lying, hanging or damping: stand it up with its remote
+  or app first.
+- **Torque off does not go limp.** Disabling a module's torque stops
+  Solarian commanding it, and the robot's own controller holds the joints.
+- **Base odometry is dead reckoning** from the twist sent, because the SDK
+  publishes no pose for its walking controller.
+- **Camera.** `X2CameraModule` reads the JPEG streams the SDK publishes, and
+  its port names the sensor, e.g. `ros2:rgbd_head_front`. The raw streams are
+  too heavy to cross between the robot's computers.
+- **Voice.** `backend: agibot-x2` in solarian-voice uses the robot's
+  microphones and speaker. The robot detects speech itself and listens after
+  its wake word. Put its voice interaction in `only_voice` mode so that one
+  wake word keeps it listening. It streams, so it also serves solarian-voice's
+  live engine at `live.audio_rate: 16000`. The robot sends audio only while
+  it hears speech, so the backend fills the gaps with silence, and it plays
+  the session's voice as one stream that `STOP_SPEAKING` cuts off. Whether
+  the microphones are cleaned of the robot's own voice is not yet confirmed;
+  if the live voice keeps stopping as if interrupted, use `live.duplex: half`.
+
+Still to confirm on Agibot's simulator or the robot:
+- whether the X2 walks in upper-body mode (`WALKS_IN_UPPER_BODY_MODE` in
+  `bridge.py`);
+- whether `hand_sub_mode` 0 with no hand targets leaves the hands alone.
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest tests
+```

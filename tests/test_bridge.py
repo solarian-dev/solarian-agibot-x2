@@ -1,0 +1,185 @@
+import math
+import multiprocessing
+import os
+
+import numpy as np
+import pytest
+
+from solarian_agibot_x2 import bridge as bridge_module
+from solarian_agibot_x2.bridge import MAX_JOINT_SPEED, PERIOD_S, STOP_STREAM_S, X2Bridge
+from solarian_agibot_x2.transport import DAMPING, HEAD_ONLY, STAND, UPPER_BODY, FakeTransport
+
+
+@pytest.fixture
+def robot():
+    return FakeTransport()
+
+
+@pytest.fixture
+def bridge(robot):
+    bridge = X2Bridge(robot)
+    bridge.open(run=False)
+    for group in ("left_arm", "right_arm", "head"):
+        bridge.hold(group)
+    yield bridge
+    bridge.close()
+
+
+def run(bridge, seconds, start=0.0):
+    """Step the bridge as its thread would, letting each mode switch finish."""
+    t = start
+    for _ in range(round(seconds / PERIOD_S)):
+        t += PERIOD_S
+        bridge.step(t)
+        if bridge.pending_mode_switch is not None:
+            bridge.pending_mode_switch.result(timeout=2.0)
+    return t
+
+
+def test_moving_an_arm_switches_to_upper_body_mode_and_sends_both_arms(bridge, robot):
+    bridge.set_targets("right_arm", {3: 0.5})
+
+    run(bridge, 1.0)
+
+    assert robot.mode_requests == [UPPER_BODY]
+    head, arms = robot.upper_body[-1]
+    assert arms[10] == pytest.approx(0.5, abs=0.01)
+    assert np.allclose(arms[:7], 0.0), "the left arm is held where it stands"
+
+
+def test_published_targets_start_from_the_joints_and_obey_the_rate_limit(bridge, robot):
+    robot.arms.positions[0] = -0.4
+    bridge.set_targets("left_arm", {0: 1.0})
+
+    run(bridge, 2.0)
+
+    left = np.array([arms[0] for _, arms in robot.upper_body])
+    assert left[0] == pytest.approx(-0.4, abs=MAX_JOINT_SPEED * PERIOD_S)
+    assert np.max(np.abs(np.diff(left))) <= MAX_JOINT_SPEED * PERIOD_S + 1e-9
+    assert left[-1] == pytest.approx(1.0, abs=0.01)
+
+
+def test_nothing_is_published_until_a_group_moves(bridge, robot):
+    bridge.set_targets("left_arm", {0: 0.0})
+
+    run(bridge, 0.5)
+
+    assert robot.upper_body == []
+    assert robot.mode_requests == []
+
+
+def test_the_head_waits_while_the_arms_are_busy_then_gets_head_only(bridge, robot):
+    bridge.set_targets("right_arm", {3: 0.5})
+    t = run(bridge, 0.5)
+    bridge.set_targets("head", {0: 0.3})
+
+    t = run(bridge, 1.0, t)
+    assert robot.current_mode == UPPER_BODY
+
+    t = run(bridge, bridge_module.ARMS_BUSY_S, t)
+    assert robot.current_mode == HEAD_ONLY
+    run(bridge, 1.0, t)
+    head, _ = robot.upper_body[-1]
+    assert head[0] == pytest.approx(0.3, abs=0.01)
+
+
+def test_walking_asks_for_stable_stand_and_a_held_arm_does_not_pull_back(bridge, robot):
+    bridge.set_targets("right_arm", {3: 0.5})
+    t = run(bridge, 1.0)
+    assert robot.current_mode == UPPER_BODY
+
+    for _ in range(25):
+        bridge.set_twist(0.2, 0.0, 0.0)
+        t = run(bridge, PERIOD_S, t)
+    bridge.set_targets("right_arm", {3: 0.5})
+    t = run(bridge, 2.0, t)
+
+    assert robot.mode_requests == [UPPER_BODY, STAND]
+    assert robot.current_mode == STAND
+    assert any(v == (0.2, 0.0, 0.0) for v in robot.velocities)
+
+
+def test_the_twist_times_out_and_zeros_stream_for_a_while(bridge, robot):
+    bridge.set_twist(0.2, 0.0, 0.3)
+    run(bridge, 0.1)
+    assert robot.velocities[-1] == (0.2, 0.0, 0.3)
+
+    t = run(bridge, 0.5, 0.1)
+    assert robot.velocities[-1] == (0.0, 0.0, 0.0)
+    sent = len(robot.velocities)
+
+    run(bridge, STOP_STREAM_S + 0.5, t)
+    assert len(robot.velocities) < sent + round(STOP_STREAM_S / PERIOD_S)
+    tail = len(robot.velocities)
+    run(bridge, 0.5, t + STOP_STREAM_S + 0.5)
+    assert len(robot.velocities) == tail, "streaming ends after the stop"
+
+
+def test_odometry_integrates_the_twist_sent(bridge):
+    t = 0.0
+    for _ in range(50):
+        bridge.set_twist(0.2, 0.0, math.pi / 2)
+        t = run(bridge, PERIOD_S, t)
+
+    x, y, yaw = bridge.odometry
+    assert yaw == pytest.approx(math.pi / 2, abs=0.05)
+    assert math.hypot(x, y) == pytest.approx(0.2 * 2 / math.pi * math.sqrt(2), abs=0.02)
+
+
+def test_nothing_moves_a_robot_that_is_not_standing(bridge, robot, caplog):
+    robot.current_mode = DAMPING
+    bridge.mode = DAMPING
+    bridge.set_targets("right_arm", {3: 0.5})
+    bridge.set_twist(0.2, 0.0, 0.0)
+
+    run(bridge, 0.5)
+
+    assert robot.mode_requests == []
+    assert robot.upper_body == []
+    assert all(v == (0.0, 0.0, 0.0) for v in robot.velocities)
+    assert "stand it up" in caplog.text
+
+
+def test_a_refused_mode_is_logged_and_retried_later(bridge, robot, caplog):
+    robot.refuse[UPPER_BODY] = 9
+    bridge.set_targets("right_arm", {3: 0.5})
+
+    run(bridge, 1.0)
+    assert robot.mode_requests == [UPPER_BODY]
+    assert "a motion is playing" in caplog.text
+
+    del robot.refuse[UPPER_BODY]
+    run(bridge, bridge_module.MODE_RETRY_S + 0.5, 1.0)
+    assert robot.current_mode == UPPER_BODY
+
+
+def test_a_released_group_is_left_to_the_robot(bridge, robot):
+    bridge.set_targets("right_arm", {3: 0.5})
+    t = run(bridge, 1.0)
+    bridge.release("right_arm")
+    published = len(robot.upper_body)
+
+    run(bridge, 0.5, t)
+
+    assert len(robot.upper_body) == published
+
+
+def _attach_ros_bridge(queue):
+    try:
+        bridge_module._lock_robot()
+        queue.put("locked")
+    except RuntimeError as exc:
+        queue.put(str(exc))
+
+
+def test_a_second_process_cannot_command_the_robot(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge_module, "_LOCK_PATH", str(tmp_path / "x2.lock"))
+    fd = bridge_module._lock_robot()
+    try:
+        queue = multiprocessing.get_context("fork").Queue()
+        child = multiprocessing.get_context("fork").Process(target=_attach_ros_bridge, args=(queue,))
+        child.start()
+        child.join(timeout=10)
+        assert "run as threads" in queue.get(timeout=1)
+    finally:
+        os.close(fd)

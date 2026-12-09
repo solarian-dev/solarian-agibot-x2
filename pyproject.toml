@@ -1,0 +1,65 @@
+[project]
+name = "solarian-agibot-x2"
+version = "0.1.0"
+description = "Agibot X2 Ultra humanoid for Solarian: arms, head and walking base, its MuJoCo models, and the bridge to its ROS 2 SDK"
+authors = [
+    {name = "Raul Garreta", email = "raul@solarian.dev"}
+]
+readme = "README.md"
+# The code is Apache-2.0; the robot model under assets/ is Agibot's, under
+# Mulan PSL v2 (assets/LICENSE-agibot-x2-model).
+license = {text = "Apache-2.0"}
+classifiers = ["License :: OSI Approved :: Apache Software License"]
+requires-python = ">=3.10"
+dependencies = [
+    "solarian>=0.10.0",
+    "solarian-agibot>=0.1.0",
+]
+
+[project.optional-dependencies]
+# The robot's SDK is ROS 2 Humble with Agibot's aimdk_msgs, installed with ROS
+# on the robot's computer rather than from PyPI; without it the modules still
+# import and run in sim or on the fake transport. The joint limits and the
+# arms' IK come from the models, so the robot needs MuJoCo too.
+hardware = ["solarian[sim]"]
+# The robot's microphones and speaker for solarian-voice (`backend: agibot-x2`).
+voice = ["solarian-voice>=0.1.0"]
+dev = ["pytest", "mujoco>=3.2", "solarian-voice>=0.1.0"]
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["solarian_agibot_x2*"]
+
+# `solarian install` copies templates/<folder>/<name>.yaml to conf/<folder>/<name>.yaml.
+# `solarian agent sync` adds agent/AGENTS.md and agent/skills to each project's agent files.
+[tool.setuptools.package-data]
+solarian_agibot_x2 = [
+    "templates/*/*.yaml",
+    "agent/*.md",
+    "agent/skills/*/*",
+    "assets/x2_body.xml",
+    "assets/x2_left_arm.xml",
+    "assets/x2_right_arm.xml",
+    "assets/x2_head.xml",
+    "assets/meshes/*.stl",
+    "assets/LICENSE-agibot-x2-model",
+]
+
+[project.entry-points."solarian.actuators"]
+agibot-x2 = "solarian_agibot_x2.actuator:X2Joint"
+
+[project.entry-points."solarian.actuator_buses"]
+agibot-x2 = "solarian_agibot_x2.bus:X2Bus"
+
+[project.entry-points."solarian.modules"]
+agibot-x2-left-arm = "solarian_agibot_x2.module:X2LeftArmModule"
+agibot-x2-right-arm = "solarian_agibot_x2.module:X2RightArmModule"
+agibot-x2-head = "solarian_agibot_x2.module:X2HeadModule"
+agibot-x2-base = "solarian_agibot_x2.module:X2BaseModule"
+agibot-x2-camera = "solarian_agibot_x2.camera:X2CameraModule"
+
+[project.entry-points."solarian.voice_backends"]
+agibot-x2 = "solarian_agibot_x2.voice:X2AudioBackend"

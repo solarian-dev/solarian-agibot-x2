@@ -1,9 +1,10 @@
 """The X2's head cameras, from the JPEG streams its SDK publishes.
 
 The camera's ``port`` is ``<transport>:<sensor>``, like the joints'. The
-sensor is its name under ``/aima/hal/sensor/``: ``rgbd_head_front`` (the front
-RGB-D camera's colour image, 1280x720 at 30 Hz), ``stereo_head_front_left`` or
-``rgb_head_rear`` (10 Hz). Only the compressed stream is read: Agibot warns
+sensor is its name under ``/aima/hal/sensor/``: ``rgb_head_front_center`` (the
+forehead, 2688x1944), ``rgbd_head_front`` (the front RGB-D camera's colour
+image, 1280x720 at 30 Hz, upside down), ``stereo_head_front_left`` (fisheye)
+or ``rgb_head_rear`` (10 Hz). Only the compressed stream is read: Agibot warns
 that the raw ones (about 90 MB/s) must not cross between the robot's
 computers. On the ``fake`` transport the camera sees black. In sim the module
 renders its ``sim:`` camera like any other.
@@ -21,6 +22,7 @@ from solarian.core.camera import Camera
 from solarian.core.camera_bus import CameraBus
 from solarian.core.configs import ModuleConfig
 from solarian.core.data import Data, ImageData
+from solarian.core.execution import ExecutionMode
 from solarian.core.module import Module
 
 #: s a read waits for the first frame before it fails.
@@ -38,6 +40,8 @@ class X2CameraBus(CameraBus):
         self._jpeg_at = -float("inf")
         self._subscription = None
         self._connected = False
+        #: The JPEG is decoded at 1/scale, the most that still covers the configured size.
+        self._scale: int | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -51,20 +55,17 @@ class X2CameraBus(CameraBus):
 
         from solarian_agibot_x2 import ros
 
-        self._subscription = ros.shared_node().create_subscription(
-            CompressedImage,
-            f"/aima/hal/sensor/{self.sensor}/rgb_image/compressed",
-            lambda msg: self.push(bytes(msg.data)),
-            ros.qos(reliable=True, depth=2),
-        )
+        # Kept once made, across reconnects: see ros.shared_node.
+        if self._subscription is None:
+            self._subscription = ros.shared_node().create_subscription(
+                CompressedImage,
+                f"/aima/hal/sensor/{self.sensor}/rgb_image/compressed",
+                lambda msg: self.push(bytes(msg.data)),
+                ros.qos(reliable=True, depth=2),
+            )
         self._connected = True
 
     def disconnect(self):
-        if self._subscription is not None:
-            from solarian_agibot_x2 import ros
-
-            ros.shared_node().destroy_subscription(self._subscription)
-            self._subscription = None
         self._connected = False
 
     def push(self, jpeg: bytes) -> None:
@@ -90,11 +91,17 @@ class X2CameraBus(CameraBus):
             jpeg, age = self._jpeg, time.monotonic() - self._jpeg_at
         if age > STALE_FRAME_S:
             raise ConnectionError(f"the X2's {self.port} camera sent nothing for {age:.1f} s")
-        frame = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if frame is None:
-            raise ValueError(f"the X2's {self.port} camera sent an image that is not a JPEG")
         name = next(iter(self.components))
         cfg = self.components[name].cfg
+        reduced = {1: cv2.IMREAD_COLOR, 2: cv2.IMREAD_REDUCED_COLOR_2, 4: cv2.IMREAD_REDUCED_COLOR_4, 8: cv2.IMREAD_REDUCED_COLOR_8}
+        frame = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), reduced[self._scale or 1])
+        if frame is None:
+            raise ValueError(f"the X2's {self.port} camera sent an image that is not a JPEG")
+        if self._scale is None:
+            # A 5 MP frame at full size costs the Orin tens of ms per decode.
+            wide, tall = (cfg.height, cfg.width) if cfg.rotation in (90, -90) else (cfg.width, cfg.height)
+            height, width = frame.shape[:2]
+            self._scale = max((s for s in reduced if width // s >= wide and height // s >= tall), default=1)
         rotations = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, -90: cv2.ROTATE_90_COUNTERCLOCKWISE}
         if cfg.rotation in rotations:
             frame = cv2.rotate(frame, rotations[cfg.rotation])
@@ -119,6 +126,9 @@ class X2CameraModule(Module):
     """One of the X2's head cameras."""
 
     kind: str = "camera"
+    #: On the robot's one ROS node (ros.py), like the joints. OpenCV decodes
+    #: the JPEG without holding the GIL.
+    execution_mode = ExecutionMode.THREAD
 
     config_class = X2CameraConfig
 

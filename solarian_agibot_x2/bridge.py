@@ -15,7 +15,14 @@ one bridge, which:
   module gives it a new target, not while it holds an old one, so an arm
   left raised before a walk does not pull the robot back out of walking;
 - reports the base's pose by integrating the twist it sent, since the SDK
-  publishes no odometry for the walking controller.
+  publishes no odometry for the walking controller;
+- yields to a person. When the robot's remote or app takes walking (the
+  input source changes to one not Solarian's) or changes the motion mode
+  itself, the bridge stops commanding the arms, head and base and stops
+  switching modes, until :meth:`X2Bridge.resume`. Walking priority alone
+  would hand the stick to the remote, but mode switches are not arbitrated:
+  without this, the next gesture would switch the mode back under the
+  operator.
 
 The modules therefore run as threads of the robot process; a second process
 attaching to the robot is refused.
@@ -38,6 +45,7 @@ from solarian_agibot_x2.transport import (
     MODE_REJECTIONS,
     STAND,
     UPPER_BODY,
+    ControlState,
     JointState,
     X2Transport,
     make_transport,
@@ -54,7 +62,10 @@ GROUP_IDS = {
 }
 BASE_IDS = range(16, 19)
 
-SOURCE = "solarian"
+#: Agibot asks third-party input sources for an ``sdk_`` prefix. Priority 40
+#: sits under the remote (80), the app (60) and the robot's own interaction
+#: (50), so any of them takes walking from Solarian.
+SOURCE = "sdk_solarian"
 SOURCE_PRIORITY = 40
 SOURCE_TIMEOUT_MS = 1000
 PERIOD_S = 0.02
@@ -118,6 +129,13 @@ class X2Bridge:
         self.odometry = np.zeros(3)
         self._stepped_at: float | None = None
         self._warned_at: dict[str, float] = {}
+        #: Who took the robot from Solarian (``rc``, ``app_proxy``, ... or
+        #: ``mode`` for a mode change), until :meth:`resume`.
+        self.operator: str | None = None
+        #: The input source and mode last seen in the robot's state, and the
+        #: modes this bridge asked for that the robot has not yet shown.
+        self._seen: ControlState | None = None
+        self._own_modes: set[str] = set()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -182,6 +200,20 @@ class X2Bridge:
             self._twist = np.array([forward, lateral, angular], dtype=float)
             self._twist_now = True
 
+    def resume(self) -> None:
+        """Command the robot again after a person took it over.
+
+        Each group waits for its module's next target, from where it stands.
+        """
+        with self._lock:
+            if self.operator is None:
+                return
+            logger.info("X2: Solarian has the robot again")
+            self.operator = None
+            for group in GROUP_IDS:
+                self._targets[group] = None
+                self._sent[group] = None
+
     def positions(self, group: str) -> np.ndarray:
         return self._state(group).positions[list(self._slice(group))]
 
@@ -207,16 +239,23 @@ class X2Bridge:
         dt = 0.0 if self._stepped_at is None else min(now - self._stepped_at, 2 * PERIOD_S)
         self._stepped_at = now
         arms, head = self.transport.arm_state(), self.transport.head_state()
+        control = self.transport.control_state()
         with self._lock:
+            if control is not None:
+                self._watch(control)
             for group in self._moved_now:
                 self._moved_at[group] = now
             self._moved_now.clear()
             if self._twist_now:
                 self._twist_at, self._twist_now = now, False
+            if self.operator is not None:
+                self._twist = np.zeros(3)
+                self._moved.clear()
+                self._streaming_until = -math.inf
             twist = self._twist if now - self._twist_at <= TWIST_TIMEOUT_S else np.zeros(3)
             walking = bool(np.any(twist))
-            wanted = self._wanted_mode(now, walking)
-            upper_body = self._upper_body(arms, head, dt)
+            wanted = None if self.operator is not None else self._wanted_mode(now, walking)
+            upper_body = None if self.operator is not None else self._upper_body(arms, head, dt)
             if walking:
                 self._streaming_until = now + STOP_STREAM_S
             stream = now <= self._streaming_until
@@ -235,6 +274,25 @@ class X2Bridge:
             self.transport.send_upper_body(SOURCE, *upper_body)
         if stream:
             self.transport.send_velocity(SOURCE, *twist)
+
+    def _watch(self, control: ControlState) -> None:
+        """Yield when someone other than Solarian takes walking or changes the mode."""
+        seen, self._seen = self._seen, control
+        if seen is None:
+            return
+        if control.input_source != seen.input_source and control.input_source not in ("", SOURCE):
+            self._yield_to(control.input_source, f"{control.input_source} took walking")
+        elif control.mode and control.mode != seen.mode:
+            if control.mode in self._own_modes:
+                self._own_modes.discard(control.mode)
+            else:
+                self._yield_to("mode", f"the mode changed to {control.mode} outside Solarian")
+
+    def _yield_to(self, operator: str, why: str) -> None:
+        if self.operator is not None:
+            return
+        logger.warning("X2: %s; Solarian stops moving the robot until it is resumed (`t` in agibot-ti).", why)
+        self.operator = operator
 
     def _walks_in(self, mode: str) -> bool:
         return mode in WALKING_MODES or (mode == UPPER_BODY and WALKS_IN_UPPER_BODY_MODE)
@@ -308,13 +366,23 @@ class X2Bridge:
     def _switch_mode(self, mode: str) -> None:
         current = self.mode
         logger.info("X2: %s -> %s", current, mode)
-        code = self.transport.set_mode(mode, SOURCE)
+        code = self._ask_mode(mode)
         # A mode with no path from the current one may have one from stable stand.
-        if code == 10 and current != STAND and self.transport.set_mode(STAND, SOURCE) == 0:
-            code = self.transport.set_mode(mode, SOURCE)
+        if code == 10 and current != STAND and self._ask_mode(STAND) == 0:
+            code = self._ask_mode(mode)
         if code:
             logger.warning("X2 refused %s: %s (code %d)", mode, MODE_REJECTIONS.get(code, "see the SDK docs"), code)
         self._read_mode()
+
+    def _ask_mode(self, mode: str) -> int:
+        """Request ``mode``, marked as Solarian's so its arrival is not taken for a person's."""
+        with self._lock:
+            self._own_modes.add(mode)
+        code = self.transport.set_mode(mode, SOURCE)
+        if code:
+            with self._lock:
+                self._own_modes.discard(mode)
+        return code
 
     def _read_mode(self) -> None:
         mode = self.transport.mode()

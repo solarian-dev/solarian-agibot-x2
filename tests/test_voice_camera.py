@@ -130,9 +130,9 @@ def test_clearing_the_player_switches_the_token():
     assert player.buffered_s == pytest.approx(0.4)
 
 
-def camera_bus(rotation=0):
+def camera_bus(rotation=0, width=640, height=480):
     cfg = types.SimpleNamespace(
-        rotation=rotation, color_mode="bgr", archive_width=None, archive_height=None,
+        rotation=rotation, width=width, height=height, color_mode="bgr", archive_width=None, archive_height=None,
         resize_width=None, resize_height=None,
     )
     return X2CameraBus("ros2:rgbd_head_front", {"camera": types.SimpleNamespace(cfg=cfg)})
@@ -154,6 +154,18 @@ def test_the_camera_decodes_and_rotates_the_latest_frame(monkeypatch):
     frame = bus.read(ImageData, ["camera"])["camera"]
 
     assert frame.shape == (64, 48, 3)
+
+
+def test_a_large_frame_is_decoded_at_the_smallest_scale_that_covers_the_configured_size(monkeypatch):
+    monkeypatch.setattr("solarian.core.optical_remap.finish_camera_frame", lambda frame, cfg: frame)
+    bus = camera_bus(width=160, height=100)
+    bus.push(jpeg(480, 640))
+
+    first = bus.read(ImageData, ["camera"])["camera"]
+    second = bus.read(ImageData, ["camera"])["camera"]
+
+    assert first.shape == (480, 640, 3)
+    assert second.shape == (120, 160, 3)
 
 
 def test_a_camera_that_stopped_sending_fails_the_read(monkeypatch):

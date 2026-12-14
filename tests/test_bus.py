@@ -31,7 +31,7 @@ def buses():
 def test_buses_on_one_transport_share_one_bridge(buses):
     right, head, base = buses
     assert right.bridge is head.bridge is base.bridge
-    assert right.bridge.transport.sources == [("solarian", 40, 1000)]
+    assert right.bridge.transport.sources == [("sdk_solarian", 40, 1000)]
 
 
 def test_normalized_values_map_onto_the_model_limits(buses):

@@ -16,7 +16,7 @@ import logging
 import threading
 import time
 import uuid
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 
@@ -30,6 +30,9 @@ SAMPLE_RATE = 16_000
 #: Names this program to the robot's audio focus and playback.
 PKG_NAME = "solarian"
 FOCUS_PRIORITY = 6
+#: Focus requests: 3 sends over about 3.5 s. The focus service answers one
+#: request at a time, seconds each when busy, so more sends only queue up.
+FOCUS_CALL = {"attempts": 3, "timeout_s": 0.5}
 #: s between the last sample going out and it being heard.
 PLAYBACK_LATENCY_S = 0.3
 
@@ -171,6 +174,7 @@ class X2AudioBackend(AudioBackend):
     def __init__(self, cfg):
         super().__init__(cfg)
         self._subscription = None
+        self._on_message: Callable[[Any], None] = lambda msg: None
         self._playback = None
         self._quiet = threading.Event()
         self._clock_thread: threading.Thread | None = None
@@ -216,10 +220,16 @@ class X2AudioBackend(AudioBackend):
 
         from solarian_agibot_x2 import ros
 
-        # A deep queue: the robot sends the start of each utterance in one burst.
-        self._subscription = ros.shared_node().create_subscription(
-            ProcessedAudioOutput, "/agent/process_audio_output", on_message, ros.qos(reliable=False, depth=500)
-        )
+        self._on_message = on_message
+        # Kept once made, across reopens: see ros.shared_node. A deep queue:
+        # the robot sends the start of each utterance in one burst.
+        if self._subscription is None:
+            self._subscription = ros.shared_node().create_subscription(
+                ProcessedAudioOutput,
+                "/agent/process_audio_output",
+                lambda msg: self._on_message(msg),
+                ros.qos(reliable=False, depth=500),
+            )
 
     def _open_speaker(self) -> None:
         from aimdk_msgs.msg import AudioPlayback
@@ -227,6 +237,8 @@ class X2AudioBackend(AudioBackend):
 
         from solarian_agibot_x2 import ros
 
+        if self._playback is not None:
+            return
         node = ros.shared_node()
         self._playback = node.create_publisher(AudioPlayback, "/aima/hal/audio/playback", ros.qos(reliable=True))
         self._request_focus = node.create_client(RequestAudioFocus, "/aimdk_5Fmsgs/srv/RequestAudioFocus")
@@ -240,11 +252,17 @@ class X2AudioBackend(AudioBackend):
         request = RequestAudioFocus.Request()
         request.focus_requester.pkg_name = PKG_NAME
         request.focus_requester.priority = FOCUS_PRIORITY
-        if not ros.call(self._request_focus, request, request.request.header).focus_response.focus_gain:
-            logger.warning("The X2 did not give Solarian the speaker; something with higher priority is playing.")
+        try:
+            response = ros.call(self._request_focus, request, request.request.header, **FOCUS_CALL)
+        except TimeoutError as exc:
+            # Focus only ranks who plays; the speaker plays without it.
+            logger.warning("The X2 did not answer about its speaker (%s); playing anyway.", exc)
+        else:
+            if not response.focus_response.focus_gain:
+                logger.warning("The X2 did not give Solarian the speaker; something with higher priority is playing.")
         self._holds_focus = True
 
-    def _release_speaker(self) -> None:
+    def _release_speaker(self, wait: bool = True) -> None:
         from aimdk_msgs.srv import AbandonAudioFocus
 
         from solarian_agibot_x2 import ros
@@ -253,7 +271,14 @@ class X2AudioBackend(AudioBackend):
         # Matched against the request field by field.
         release.focus_requester.pkg_name = PKG_NAME
         release.focus_requester.priority = FOCUS_PRIORITY
-        ros.call(self._abandon_focus, release, release.request.header)
+        if not wait:
+            release.request.header.stamp = ros.now_msg()
+            self._abandon_focus.call_async(release)
+        else:
+            try:
+                ros.call(self._abandon_focus, release, release.request.header, **FOCUS_CALL)
+            except TimeoutError as exc:
+                logger.warning("The X2 did not answer when Solarian released its speaker (%s).", exc)
         self._holds_focus = False
 
     def play(self, chunks, sample_rate, stop: threading.Event) -> None:
@@ -294,20 +319,11 @@ class X2AudioBackend(AudioBackend):
         self._publish(b"", sample_rate, uuid.uuid4().hex)
 
     def close(self) -> None:
-        from solarian_agibot_x2 import ros
-
         if self._clock_thread is not None:
             self._quiet.set()
             self._clock_thread.join(timeout=1.0)
             self._clock_thread = None
-        node = ros.shared_node()
-        if self._subscription is not None:
-            node.destroy_subscription(self._subscription)
-            self._subscription = None
-        if self._playback is not None:
-            if self._holds_focus:
-                self._release_speaker()
-            node.destroy_publisher(self._playback)
-            node.destroy_client(self._request_focus)
-            node.destroy_client(self._abandon_focus)
-            self._playback = None
+        self._on_message = lambda msg: None
+        if self._holds_focus:
+            # Sent once, unanswered: shutdown does not wait seconds on the focus service.
+            self._release_speaker(wait=False)

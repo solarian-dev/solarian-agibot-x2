@@ -71,13 +71,21 @@ License v2 (`solarian_agibot_x2/assets/LICENSE-agibot-x2-model`).
 
 On the robot, the modules talk to Agibot's SDK (AimDK X2 1.1.0), which is
 ROS 2 Humble with Agibot's `aimdk_msgs` messages. Run the robot process on
-the X2's development computer, where both are installed, with ROS sourced:
+the X2's development computer (PC2), inside Agibot's `aimdk-dev` container,
+in a virtual environment on Ubuntu's Python 3.10 rather than conda, so that
+`rclpy` and `aimdk_msgs` load. Agibot's own ROS 2 nodes already run on the
+robot's other computers; the robot process joins them as a client.
 
 ```bash
-source /opt/ros/humble/setup.bash && source <aimdk>/install/setup.bash
+podman exec -it aimdk-dev bash                  # ROS is sourced in its shells
+source ~/aimdk/install/local_setup.bash
+python3 -m venv --system-site-packages .venv && source .venv/bin/activate
 pip install "solarian-agibot-x2[hardware,voice]"
 solarian run-robot --deployment x2
 ```
+
+The agibot-ti project's README walks through the whole setup: connecting,
+building the container, and installing.
 
 Each module's port is `<transport>:<module>`. The transport comes from the
 deployment's `x2_transport`: `ros2` on the robot, `fake` for an X2 in memory
@@ -96,6 +104,15 @@ laptop with no robot and no ROS, and the camera sees black.
   head waits while the arms have moved in the last 5 s. Nothing is switched
   while the robot is lying, hanging or damping: stand it up with its remote
   or app first.
+- **A person comes first.** Walking commands go out as the input source
+  `sdk_solarian` at priority 40, under the remote (80) and the app (60), so
+  their sticks take walking at once. Mode changes are not ranked that way.
+  So when the robot reports another input source taking walking, or a mode
+  Solarian did not ask for, the bridge stops commanding the arms, head and
+  base and stops switching modes. The base module emits
+  `AgibotEvent.OPERATOR_TOOK_OVER` (`by`: `rc`, `app_proxy`, ... or `mode`),
+  and sending it `AgibotAction.RESUME_CONTROL` gives Solarian the robot back
+  (`CONTROL_RESUMED`).
 - **Torque off does not go limp.** Disabling a module's torque stops
   Solarian commanding it, and the robot's own controller holds the joints.
 - **Base odometry is dead reckoning** from the twist sent, because the SDK
@@ -105,8 +122,11 @@ laptop with no robot and no ROS, and the camera sees black.
   too heavy to cross between the robot's computers.
 - **Voice.** `backend: agibot-x2` in solarian-voice uses the robot's
   microphones and speaker. The robot detects speech itself and listens after
-  its wake word. Put its voice interaction in `only_voice` mode so that one
-  wake word keeps it listening. It streams, so it also serves solarian-voice's
+  its wake word. Put its voice interaction in `only_voice` mode, which turns
+  off Agibot's own assistant and lets one wake word keep it listening:
+  `SetAgentPropertiesRequest` with property 2 set to `only_voice`, then
+  `aima em stop-app agent && aima em start-app agent` (Agibot's FAQ,
+  "Disable the Built-in Interaction System"). It streams, so it also serves solarian-voice's
   live engine at `live.audio_rate: 16000`. The robot sends audio only while
   it hears speech, so the backend fills the gaps with silence, and it plays
   the session's voice as one stream that `STOP_SPEAKING` cuts off. Whether

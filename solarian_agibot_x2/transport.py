@@ -50,6 +50,19 @@ class JointState:
     at: float = field(default_factory=time.monotonic)
 
 
+@dataclass(frozen=True)
+class ControlState:
+    """Who holds walking and which motion mode is in effect, as the robot reports them.
+
+    ``input_source`` is the source whose walking commands the robot obeys
+    (``rc`` for its remote, ``app_proxy`` for its app, ...). It stays the
+    last one that moved the robot, even once that one has gone quiet.
+    """
+
+    input_source: str
+    mode: str
+
+
 class X2Transport(ABC):
     @abstractmethod
     def open(self, source: str, priority: int, timeout_ms: int) -> None:
@@ -81,6 +94,10 @@ class X2Transport(ABC):
     @abstractmethod
     def head_state(self) -> JointState | None: ...
 
+    @abstractmethod
+    def control_state(self) -> ControlState | None:
+        """The robot's latest :class:`ControlState`, or None before the first report."""
+
 
 class FakeTransport(X2Transport):
     """An X2 in memory: commands are recorded, and joints follow them at once."""
@@ -95,6 +112,8 @@ class FakeTransport(X2Transport):
         self.velocities: list[tuple[float, float, float]] = []
         self.arms = JointState(np.zeros(14), np.zeros(14))
         self.head = JointState(np.zeros(2), np.zeros(2))
+        #: Who holds walking; set it to ``rc`` to have the remote take over.
+        self.input_source = ""
         self.is_open = False
 
     def open(self, source, priority, timeout_ms) -> None:
@@ -132,6 +151,9 @@ class FakeTransport(X2Transport):
     def head_state(self) -> JointState | None:
         return JointState(self.head.positions.copy(), self.head.velocities.copy(), time.monotonic())
 
+    def control_state(self) -> ControlState | None:
+        return ControlState(self.input_source, self.current_mode)
+
 
 class RclpyTransport(X2Transport):
     """The X2's motion controller, through ``aimdk_msgs`` topics and services."""
@@ -140,27 +162,32 @@ class RclpyTransport(X2Transport):
         self._lock = threading.Lock()
         self._arms: JointState | None = None
         self._head: JointState | None = None
+        self._control: ControlState | None = None
         self._node = None
 
     def open(self, source, priority, timeout_ms) -> None:
-        from aimdk_msgs.msg import JointStateArray, McLocomotionVelocity, UpperBodyCommandArray
+        from aimdk_msgs.msg import JointStateArray, McCommonState, McLocomotionVelocity, UpperBodyCommandArray
         from aimdk_msgs.srv import GetMcAction, SetMcAction, SetMcInputSource
 
         from solarian_agibot_x2 import ros
 
-        node = ros.shared_node()
-        self._node = node
-        command = ros.qos(reliable=False)
-        state = ros.qos(reliable=False, transient_local=True)
-        self._upper_body = node.create_publisher(UpperBodyCommandArray, "/mc/upper_body_command", command)
-        self._velocity = node.create_publisher(McLocomotionVelocity, "/aima/mc/locomotion/velocity", command)
-        self._subscriptions = [
-            node.create_subscription(JointStateArray, "/aima/hal/joint/arm/state", self._on_arm_state, state),
-            node.create_subscription(JointStateArray, "/aima/hal/joint/head/state", self._on_head_state, state),
-        ]
-        self._get_mode = node.create_client(GetMcAction, "/aimdk_5Fmsgs/srv/GetMcAction")
-        self._set_mode = node.create_client(SetMcAction, "/aimdk_5Fmsgs/srv/SetMcAction")
-        self._input_source = node.create_client(SetMcInputSource, "/aimdk_5Fmsgs/srv/SetMcInputSource")
+        # Kept once made, across reopens: see ros.shared_node.
+        if self._node is None:
+            node = ros.shared_node()
+            self._node = node
+            command = ros.qos(reliable=False)
+            state = ros.qos(reliable=False, transient_local=True)
+            self._upper_body = node.create_publisher(UpperBodyCommandArray, "/mc/upper_body_command", command)
+            self._velocity = node.create_publisher(McLocomotionVelocity, "/aima/mc/locomotion/velocity", command)
+            for message, topic, on_message in (
+                (JointStateArray, "/aima/hal/joint/arm/state", self._on_arm_state),
+                (JointStateArray, "/aima/hal/joint/head/state", self._on_head_state),
+                (McCommonState, "/aima/mc/common/state", self._on_common_state),
+            ):
+                node.create_subscription(message, topic, on_message, state)
+            self._get_mode = node.create_client(GetMcAction, "/aimdk_5Fmsgs/srv/GetMcAction")
+            self._set_mode = node.create_client(SetMcAction, "/aimdk_5Fmsgs/srv/SetMcAction")
+            self._input_source = node.create_client(SetMcInputSource, "/aimdk_5Fmsgs/srv/SetMcInputSource")
         self._register_input_source(source, priority, timeout_ms)
 
     def _register_input_source(self, source: str, priority: int, timeout_ms: int) -> None:
@@ -182,16 +209,7 @@ class RclpyTransport(X2Transport):
         raise ConnectionError(f"the X2 would not register the input source '{source}' for walking")
 
     def close(self) -> None:
-        node = self._node
-        if node is None:
-            return
-        for subscription in self._subscriptions:
-            node.destroy_subscription(subscription)
-        node.destroy_publisher(self._upper_body)
-        node.destroy_publisher(self._velocity)
-        for client in (self._get_mode, self._set_mode, self._input_source):
-            node.destroy_client(client)
-        self._node = None
+        """Nothing to release: the topics and services stay open with the process's node."""
 
     def mode(self) -> str:
         from aimdk_msgs.srv import GetMcAction
@@ -216,13 +234,16 @@ class RclpyTransport(X2Transport):
     def send_upper_body(self, source, head, arms) -> None:
         from aimdk_msgs.msg import UpperBodyCommandArray
 
-        from solarian_agibot_x2 import ros
-
         msg = UpperBodyCommandArray()
-        msg.header.stamp = ros.now_msg()
+        # Stamp 0: the motion controller stamps it on arrival. It discards a
+        # command stamped more than 200 ms from its own clock, on PC1, and
+        # nothing keeps PC2's that close.
         msg.source = source
-        # No hand sub-mode and no hand targets: the hands are not Solarian's.
-        msg.hand_sub_mode = 0
+        # The motion controller drops a command with no hand sub-mode, arms
+        # included. Claw at 0 is a no-op on an X2 without hands; with claws
+        # fitted it would hold them at 0.
+        msg.hand_sub_mode = UpperBodyCommandArray.HAND_CLAW_OPEN_CLOSE
+        msg.hand_pos = [0.0, 0.0]
         msg.head_pos = [float(v) for v in head]
         msg.arm_pos = [float(v) for v in arms]
         self._upper_body.publish(msg)
@@ -250,6 +271,11 @@ class RclpyTransport(X2Transport):
         with self._lock:
             self._head = state
 
+    def _on_common_state(self, msg) -> None:
+        state = ControlState(msg.input_source.name, msg.action_info.action_desc)
+        with self._lock:
+            self._control = state
+
     def arm_state(self) -> JointState | None:
         with self._lock:
             return self._arms
@@ -257,6 +283,10 @@ class RclpyTransport(X2Transport):
     def head_state(self) -> JointState | None:
         with self._lock:
             return self._head
+
+    def control_state(self) -> ControlState | None:
+        with self._lock:
+            return self._control
 
 
 def _joint_state(msg) -> JointState:

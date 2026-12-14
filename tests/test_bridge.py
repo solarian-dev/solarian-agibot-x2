@@ -7,7 +7,7 @@ import pytest
 
 from solarian_agibot_x2 import bridge as bridge_module
 from solarian_agibot_x2.bridge import MAX_JOINT_SPEED, PERIOD_S, STOP_STREAM_S, X2Bridge
-from solarian_agibot_x2.transport import DAMPING, HEAD_ONLY, STAND, UPPER_BODY, FakeTransport
+from solarian_agibot_x2.transport import DAMPING, HEAD_ONLY, LOCOMOTION, STAND, UPPER_BODY, FakeTransport
 
 
 @pytest.fixture
@@ -162,6 +162,61 @@ def test_a_released_group_is_left_to_the_robot(bridge, robot):
     run(bridge, 0.5, t)
 
     assert len(robot.upper_body) == published
+
+
+def test_the_remote_taking_walking_stops_solarian_until_resumed(bridge, robot, caplog):
+    bridge.set_targets("right_arm", {3: 0.5})
+    t = run(bridge, 1.0)
+    assert robot.current_mode == UPPER_BODY
+
+    robot.input_source = "rc"
+    t = run(bridge, 0.1, t)
+    published, requests = len(robot.upper_body), list(robot.mode_requests)
+    robot.current_mode = LOCOMOTION
+    bridge.set_targets("right_arm", {3: -0.5})
+    bridge.set_twist(0.2, 0.0, 0.0)
+    t = run(bridge, bridge_module.MODE_RETRY_S + 1.0, t)
+
+    assert bridge.operator == "rc"
+    assert "rc took walking" in caplog.text
+    assert len(robot.upper_body) == published
+    assert robot.mode_requests == requests, "the operator's mode is left alone"
+    assert all(v == (0.0, 0.0, 0.0) for v in robot.velocities[-10:])
+
+    bridge.resume()
+    bridge.set_targets("right_arm", {3: -0.5})
+    run(bridge, 2.0, t)
+
+    assert bridge.operator is None
+    assert robot.current_mode == UPPER_BODY
+    _, arms = robot.upper_body[-1]
+    assert arms[10] == pytest.approx(-0.5, abs=0.01)
+
+
+def test_a_mode_changed_outside_solarian_stops_it(bridge, robot):
+    bridge.set_targets("right_arm", {3: 0.5})
+    t = run(bridge, 1.0)
+
+    robot.current_mode = LOCOMOTION
+    bridge.set_targets("right_arm", {3: -0.5})
+    run(bridge, bridge_module.MODE_RETRY_S + 1.0, t)
+
+    assert bridge.operator == "mode"
+    assert robot.mode_requests == [UPPER_BODY]
+
+
+def test_solarian_s_own_mode_switches_and_walking_source_are_not_a_takeover(bridge, robot):
+    bridge.set_targets("right_arm", {3: 0.5})
+    t = run(bridge, 1.0)
+    robot.input_source = bridge_module.SOURCE
+    for _ in range(25):
+        bridge.set_twist(0.2, 0.0, 0.0)
+        t = run(bridge, PERIOD_S, t)
+    bridge.set_targets("head", {0: 0.3})
+    run(bridge, bridge_module.ARMS_BUSY_S + 1.0, t)
+
+    assert robot.mode_requests == [UPPER_BODY, STAND, HEAD_ONLY]
+    assert bridge.operator is None
 
 
 def _attach_ros_bridge(queue):

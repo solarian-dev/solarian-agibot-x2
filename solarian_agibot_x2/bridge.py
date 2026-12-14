@@ -87,6 +87,11 @@ STATE_MAX_AGE_S = 0.5
 #: s between requests for the same mode, and between reads of the mode.
 MODE_RETRY_S = 2.0
 MODE_READ_S = 1.0
+#: SetMcAction's "a motion is playing". Refused this many times in a row, with
+#: no mode change between, the robot is locked: an animation that never ends
+#: holds the motion controller until a power cycle.
+MOTION_BUSY = 9
+LOCKED_AFTER = 3
 #: The modes the bridge switches between on its own. From any other (lying,
 #: hanging, damping, position stand) a person stands the robot up first.
 AUTO_MODES = {STAND, LOCOMOTION, UPPER_BODY, HEAD_ONLY}
@@ -107,6 +112,8 @@ class X2Bridge:
         self.mode = ""
         self._mode_read_at = -math.inf
         self._mode_asked: dict[str, float] = {}
+        #: Consecutive "a motion is playing" refusals since the mode last changed.
+        self._busy_refusals = 0
         self._mode_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="x2-mode")
         #: The mode switch or mode read under way, if any.
         self.pending_mode_switch: concurrent.futures.Future | None = None
@@ -243,6 +250,11 @@ class X2Bridge:
         with self._lock:
             if control is not None:
                 self._watch(control)
+                # The robot's own report, every cycle: a switch's reply comes
+                # before the mode has changed, and nothing reads the mode again
+                # while a group still waits for it.
+                if control.mode and control.mode != self.mode:
+                    self._mode_changed(control.mode, now)
             for group in self._moved_now:
                 self._moved_at[group] = now
             self._moved_now.clear()
@@ -365,12 +377,22 @@ class X2Bridge:
 
     def _switch_mode(self, mode: str) -> None:
         current = self.mode
-        logger.info("X2: %s -> %s", current, mode)
+        locked = self._busy_refusals >= LOCKED_AFTER
+        if not locked:
+            logger.info("X2: %s -> %s", current, mode)
         code = self._ask_mode(mode)
         # A mode with no path from the current one may have one from stable stand.
         if code == 10 and current != STAND and self._ask_mode(STAND) == 0:
             code = self._ask_mode(mode)
-        if code:
+        self._busy_refusals = self._busy_refusals + 1 if code == MOTION_BUSY else 0
+        if self._busy_refusals == LOCKED_AFTER:
+            logger.error(
+                "The X2 refuses every mode change (\"a motion is playing\"), so the %s stays as it is: "
+                "the robot is locked, which waking Agibot's assistant outside stable stand does. "
+                "Stop Solarian, power cycle the robot, stand it up and say the wake word, then start Solarian.",
+                "head" if current == UPPER_BODY else "arms" if current == HEAD_ONLY else "upper body",
+            )
+        elif code and not locked:
             logger.warning("X2 refused %s: %s (code %d)", mode, MODE_REJECTIONS.get(code, "see the SDK docs"), code)
         self._read_mode()
 
@@ -388,8 +410,16 @@ class X2Bridge:
         mode = self.transport.mode()
         with self._lock:
             if mode != self.mode:
-                logger.info("X2 now in %s", mode)
-            self.mode = mode
+                self._mode_changed(mode, time.monotonic())
+
+    def _mode_changed(self, mode: str, now: float) -> None:
+        asked = self._mode_asked.get(mode)
+        if asked is not None and now - asked < 10.0:
+            logger.info("X2 now in %s, %.2f s after Solarian asked", mode, now - asked)
+        else:
+            logger.info("X2 now in %s", mode)
+        self.mode = mode
+        self._busy_refusals = 0
 
     def _warn(self, key: str, message: str) -> None:
         now = time.monotonic()

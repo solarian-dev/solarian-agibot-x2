@@ -47,6 +47,18 @@ def test_moving_an_arm_switches_to_upper_body_mode_and_sends_both_arms(bridge, r
     assert np.allclose(arms[:7], 0.0), "the left arm is held where it stands"
 
 
+def test_the_arms_move_once_the_robot_reports_the_mode_not_at_the_next_retry(bridge, robot, monkeypatch):
+    """The switch is answered before the mode has changed, as on the X2."""
+    monkeypatch.setattr(robot, "mode", lambda: STAND)
+    bridge.set_targets("right_arm", {3: 0.5})
+
+    run(bridge, 0.2)
+
+    assert robot.mode_requests == [UPPER_BODY]
+    assert bridge.mode == UPPER_BODY, "taken from the robot's state, though a read still says stand"
+    assert robot.upper_body, "the arm is sent well within the 2 s before a switch is asked again"
+
+
 def test_published_targets_start_from_the_joints_and_obey_the_rate_limit(bridge, robot):
     robot.arms.positions[0] = -0.4
     bridge.set_targets("left_arm", {0: 1.0})
@@ -151,6 +163,17 @@ def test_a_refused_mode_is_logged_and_retried_later(bridge, robot, caplog):
     del robot.refuse[UPPER_BODY]
     run(bridge, bridge_module.MODE_RETRY_S + 0.5, 1.0)
     assert robot.current_mode == UPPER_BODY
+
+
+def test_a_locked_robot_is_reported_once_with_the_way_out(bridge, robot, caplog):
+    robot.refuse[UPPER_BODY] = 9
+    bridge.set_targets("right_arm", {3: 0.5})
+
+    run(bridge, (bridge_module.LOCKED_AFTER + 3) * bridge_module.MODE_RETRY_S)
+
+    assert len(robot.mode_requests) > bridge_module.LOCKED_AFTER + 1, "it keeps asking"
+    assert caplog.text.count("power cycle") == 1
+    assert caplog.text.count("refused") == bridge_module.LOCKED_AFTER - 1
 
 
 def test_a_released_group_is_left_to_the_robot(bridge, robot):

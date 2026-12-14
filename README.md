@@ -121,17 +121,49 @@ laptop with no robot and no ROS, and the camera sees black.
   its port names the sensor, e.g. `ros2:rgbd_head_front`. The raw streams are
   too heavy to cross between the robot's computers.
 - **Voice.** `backend: agibot-x2` in solarian-voice uses the robot's
-  microphones and speaker. The robot detects speech itself and listens after
-  its wake word. Put its voice interaction in `only_voice` mode, which turns
-  off Agibot's own assistant and lets one wake word keep it listening:
-  `SetAgentPropertiesRequest` with property 2 set to `only_voice`, then
-  `aima em stop-app agent && aima em start-app agent` (Agibot's FAQ,
-  "Disable the Built-in Interaction System"). It streams, so it also serves solarian-voice's
-  live engine at `live.audio_rate: 16000`. The robot sends audio only while
-  it hears speech, so the backend fills the gaps with silence, and it plays
-  the session's voice as one stream that `STOP_SPEAKING` cuts off. Whether
-  the microphones are cleaned of the robot's own voice is not yet confirmed;
-  if the live voice keeps stopping as if interrupted, use `live.duplex: half`.
+  microphones and speaker, and plays the session's voice as one stream that
+  `STOP_SPEAKING` cuts off. `backend_options` in `conf/modules/voice.yaml`
+  picks the microphones:
+
+  ```yaml
+  backend_options:
+    input: raw              # or assistant
+    mic_channel: 1          # 0-3, the robot's four microphones
+    canceller: webrtc       # or localvqe
+    localvqe_library: null  # liblocalvqe.so, for canceller: localvqe
+    localvqe_model: null    # localvqe-v1.4-aec-200K-f32.gguf
+    noise_suppression: true
+    auto_gain_control: false
+  ```
+
+  - `raw` (the default; live engine at `live.audio_rate: 16000`) reads
+    `/aima/hal/audio/capture`, which is always on: 4 microphones and 2
+    channels of what the speaker plays. Solarian removes the robot's own voice
+    in a process of its own, so the robot's busy process cannot starve it.
+    - `canceller: webrtc` needs the `aec` extra
+      (`pip install 'solarian-agibot-x2[aec]'`). The echo drops from -29 to
+      about -62 dBFS, but while the robot talks the customer is muted too:
+      its echo reaches the microphones 25 dB louder than they do, so they
+      cannot interrupt it.
+    - `canceller: localvqe` runs [LocalVQE](https://github.com/localai-org/LocalVQE)'s
+      echo-only model, which keeps the customer's voice over the robot's
+      (5 ms per 16 ms frame on one of PC2's cores). Build the library and
+      download the model as the agibot-ti project's `deploy/x2/install.sh`
+      does. Set `noise_suppression: false` and `auto_gain_control: true`:
+      it leaves speech at about -47 dBFS, and WebRTC's noise suppression
+      after it garbles the speech.
+    - Without either, `live.duplex: half` mutes the input while the robot
+      talks instead.
+    On start the backend puts Agibot's assistant in `no_voice`
+    (`SetAgentPropertiesRequest`, property 2), so it never listens for its
+    wake word. Said outside stable stand, the wake word starts an animation
+    that never ends, and the robot refuses every mode change until a power
+    cycle.
+  - `assistant` reads what Agibot's assistant hears: denoised, cut into
+    utterances, and only after its wake word. Set property 2 to `only_voice`
+    so one wake word keeps it listening, and wake it in stable stand. The
+    chained engine needs this input. For the live engine the backend fills
+    the gaps between utterances with silence.
 
 Still to confirm on Agibot's simulator or the robot:
 - whether the X2 walks in upper-body mode (`WALKS_IN_UPPER_BODY_MODE` in

@@ -94,9 +94,10 @@ class SilenceFill:
             if self._started_at is None:
                 self._started_at = now
             owed = int((now - self._started_at) * self.rate) - self._sent
-            if owed > 0:
-                self._on_audio(bytes(2 * owed))
-                self._sent += owed
+            # Empty while a burst keeps the stream ahead: the session counts a
+            # gap between calls as this process stalling, and it is not.
+            self._on_audio(bytes(2 * max(owed, 0)))
+            self._sent += max(owed, 0)
 
 
 class StreamPlayer(AudioPlayer):

@@ -54,7 +54,7 @@ def test_silence_fills_the_stream_where_the_robot_sent_nothing():
     clock.now += 0.03125
     fill.tick()
 
-    assert sent == [bytes(1000)], "500 samples of zeros"
+    assert [pcm for pcm in sent if pcm] == [bytes(1000)], "500 samples of zeros"
 
 
 def test_a_burst_of_speech_puts_the_stream_ahead_until_a_silence():
@@ -66,11 +66,11 @@ def test_a_burst_of_speech_puts_the_stream_ahead_until_a_silence():
     fill.push(speech)
     clock.now += 0.5
     fill.tick()
-    assert sent == [speech], "a second of speech covers the next half second"
+    assert sent[-2:] == [speech, b""], "a second of speech covers the next half second; the tick still reports in"
 
     clock.now += 0.5625
     fill.tick()
-    assert sent[1:] == [bytes(2000)]
+    assert sent[-1] == bytes(2000)
 
 
 def test_the_player_holds_the_first_audio_then_passes_it_through():

@@ -96,7 +96,8 @@ class X2BaseModule(AgibotBaseModule):
     :attr:`AgibotEvent.OPERATOR_TOOK_OVER` when a person takes the X2 with its
     remote or app (and the bridge stops moving the arms, head and base), and
     :attr:`AgibotEvent.CONTROL_RESUMED` after
-    :attr:`AgibotAction.RESUME_CONTROL`. In sim nobody takes over.
+    :attr:`AgibotAction.RESUME_CONTROL`, or once a person puts the X2 in
+    stable stand. In sim nobody takes over.
     """
 
     execution_mode = ExecutionMode.THREAD

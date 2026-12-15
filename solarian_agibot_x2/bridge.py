@@ -19,10 +19,11 @@ one bridge, which:
 - yields to a person. When the robot's remote or app takes walking (the
   input source changes to one not Solarian's) or changes the motion mode
   itself, the bridge stops commanding the arms, head and base and stops
-  switching modes, until :meth:`X2Bridge.resume`. Walking priority alone
-  would hand the stick to the remote, but mode switches are not arbitrated:
-  without this, the next gesture would switch the mode back under the
-  operator.
+  switching modes, until :meth:`X2Bridge.resume` or until a person puts the
+  robot in stable stand, which hands it back: that is how it is stood up
+  after a boot or damping. Walking priority alone would hand the stick to
+  the remote, but mode switches are not arbitrated: without this, the next
+  gesture would switch the mode back under the operator.
 
 The modules therefore run as threads of the robot process; a second process
 attaching to the robot is refused.
@@ -213,13 +214,7 @@ class X2Bridge:
         Each group waits for its module's next target, from where it stands.
         """
         with self._lock:
-            if self.operator is None:
-                return
-            logger.info("X2: Solarian has the robot again")
-            self.operator = None
-            for group in GROUP_IDS:
-                self._targets[group] = None
-                self._sent[group] = None
+            self._take_back("resumed")
 
     def positions(self, group: str) -> np.ndarray:
         return self._state(group).positions[list(self._slice(group))]
@@ -288,7 +283,8 @@ class X2Bridge:
             self.transport.send_velocity(SOURCE, *twist)
 
     def _watch(self, control: ControlState) -> None:
-        """Yield when someone other than Solarian takes walking or changes the mode."""
+        """Yield when someone other than Solarian takes walking or changes the
+        mode, and take the robot back when a person puts it in stable stand."""
         seen, self._seen = self._seen, control
         if seen is None:
             return
@@ -297,14 +293,29 @@ class X2Bridge:
         elif control.mode and control.mode != seen.mode:
             if control.mode in self._own_modes:
                 self._own_modes.discard(control.mode)
+            elif control.mode == STAND:
+                self._take_back(f"put in {STAND}")
             else:
                 self._yield_to("mode", f"the mode changed to {control.mode} outside Solarian")
 
     def _yield_to(self, operator: str, why: str) -> None:
         if self.operator is not None:
             return
-        logger.warning("X2: %s; Solarian stops moving the robot until it is resumed (`t` in agibot-ti).", why)
+        logger.warning(
+            "X2: %s; Solarian stops moving the robot until a person puts it in %s, or it is resumed (`t` in agibot-ti).",
+            why, STAND,
+        )
         self.operator = operator
+
+    def _take_back(self, why: str) -> None:
+        """Command the robot again, each group from where it stands. Call under ``_lock``."""
+        if self.operator is None:
+            return
+        logger.info("X2: %s; Solarian has the robot again", why)
+        self.operator = None
+        for group in GROUP_IDS:
+            self._targets[group] = None
+            self._sent[group] = None
 
     def _walks_in(self, mode: str) -> bool:
         return mode in WALKING_MODES or (mode == UPPER_BODY and WALKS_IN_UPPER_BODY_MODE)

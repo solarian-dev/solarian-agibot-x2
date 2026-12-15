@@ -228,6 +228,41 @@ def test_a_mode_changed_outside_solarian_stops_it(bridge, robot):
     assert robot.mode_requests == [UPPER_BODY]
 
 
+def test_standing_the_robot_up_is_not_a_takeover(bridge, robot):
+    robot.current_mode = DAMPING
+    bridge.mode = DAMPING
+    t = run(bridge, 0.1)
+
+    robot.current_mode = STAND
+    t = run(bridge, 0.1, t)
+    bridge.set_targets("right_arm", {3: 0.5})
+    run(bridge, 1.0, t)
+
+    assert bridge.operator is None
+    assert robot.mode_requests == [UPPER_BODY]
+    _, arms = robot.upper_body[-1]
+    assert arms[10] == pytest.approx(0.5, abs=0.01)
+
+
+def test_a_person_putting_the_robot_in_stable_stand_hands_it_back(bridge, robot):
+    bridge.set_targets("right_arm", {3: 0.5})
+    t = run(bridge, 1.0)
+    robot.input_source = "rc"
+    robot.current_mode = LOCOMOTION
+    t = run(bridge, 0.5, t)
+    assert bridge.operator == "rc"
+
+    robot.current_mode = STAND
+    t = run(bridge, 0.1, t)
+    bridge.set_targets("right_arm", {3: -0.5})
+    run(bridge, 2.0, t)
+
+    assert bridge.operator is None, "the remote stays the input source, and does not take the robot again"
+    assert robot.current_mode == UPPER_BODY
+    _, arms = robot.upper_body[-1]
+    assert arms[10] == pytest.approx(-0.5, abs=0.01)
+
+
 def test_solarian_s_own_mode_switches_and_walking_source_are_not_a_takeover(bridge, robot):
     bridge.set_targets("right_arm", {3: 0.5})
     t = run(bridge, 1.0)

@@ -6,12 +6,14 @@ actuator_port: ${oc.select:deployment.x2_transport,ros2}:base
 frequency: 50
 
 # Body twist limits (m/s, rad/s) and ramps (m/s^2, rad/s^2). The X2's own
-# controller walks up to about 1 m/s; these stay at a walk around people.
-max_forward_speed: 0.4
-max_lateral_speed: 0.2
-max_angular_speed: 0.6
-max_linear_accel: 0.5
-max_angular_accel: 1.5
+# controller walks up to about 1 m/s; these stay at a walk around people. It
+# does not step cleanly under 0.2 m/s, forward or sideways, so the ramps get
+# through that quickly.
+max_forward_speed: 0.6
+max_lateral_speed: 0.4
+max_angular_speed: 1.0
+max_linear_accel: 1.0
+max_angular_accel: 3.0
 # Stops walking this long after the last SET_VELOCITY.
 command_timeout_s: 0.3
 

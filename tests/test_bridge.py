@@ -127,6 +127,18 @@ def test_the_twist_times_out_and_zeros_stream_for_a_while(bridge, robot):
     assert len(robot.velocities) == tail, "streaming ends after the stop"
 
 
+def test_a_twist_too_slow_to_step_for_is_neither_sent_nor_walked(bridge, robot):
+    t = 0.0
+    for _ in range(25):
+        bridge.set_twist(0.25, 0.1, 0.05)
+        t = run(bridge, PERIOD_S, t)
+
+    assert robot.velocities[-1] == (0.25, 0.0, 0.0)
+    x, y, yaw = bridge.odometry
+    assert x > 0.1
+    assert y == 0.0 and yaw == 0.0
+
+
 def test_odometry_integrates_the_twist_sent(bridge):
     t = 0.0
     for _ in range(50):
@@ -216,6 +228,79 @@ def test_the_remote_taking_walking_stops_solarian_until_resumed(bridge, robot, c
     assert arms[10] == pytest.approx(-0.5, abs=0.01)
 
 
+def test_the_app_taking_walking_in_head_only_gets_stable_stand_and_keeps_the_robot(bridge, robot):
+    bridge.set_targets("head", {0: 0.3})
+    t = run(bridge, 1.0)
+    assert robot.current_mode == HEAD_ONLY
+
+    robot.input_source = "app_proxy"
+    t = run(bridge, bridge_module.MODE_RETRY_S + 1.0, t)
+
+    assert robot.mode_requests == [HEAD_ONLY, STAND]
+    assert robot.current_mode == STAND
+    assert bridge.operator == "app_proxy", "the stand Solarian asked for hands nothing back"
+
+
+def test_the_robot_standing_after_the_app_s_walk_keeps_it_with_the_app(bridge, robot):
+    bridge.set_targets("head", {0: 0.3})
+    t = run(bridge, 1.0)
+    robot.input_source = "app_proxy"
+    t = run(bridge, 0.5, t)
+    robot.current_mode = LOCOMOTION
+    t = run(bridge, 0.5, t)
+
+    robot.current_mode = STAND
+    bridge.set_targets("head", {0: -0.3})
+    run(bridge, bridge_module.MODE_RETRY_S + 1.0, t)
+
+    assert bridge.operator == "app_proxy"
+    assert robot.current_mode == STAND, "the app can walk it again"
+
+
+def test_the_robot_standing_still_after_the_app_s_walk_comes_back_to_solarian(bridge, robot):
+    bridge.set_targets("head", {0: 0.3})
+    t = run(bridge, 1.0)
+    robot.input_source = "app_proxy"
+    robot.current_mode = LOCOMOTION
+    t = run(bridge, 0.5, t)
+    robot.current_mode = STAND
+    t = run(bridge, bridge_module.HANDBACK_IDLE_S - 1.0, t)
+    assert bridge.operator == "app_proxy"
+
+    robot.current_mode = LOCOMOTION
+    t = run(bridge, 0.5, t)
+    robot.current_mode = STAND
+    t = run(bridge, bridge_module.HANDBACK_IDLE_S - 1.0, t)
+    assert bridge.operator == "app_proxy", "walking again starts the wait over"
+
+    t = run(bridge, 2.0, t)
+    assert bridge.operator is None
+    bridge.set_targets("head", {0: -0.3})
+    run(bridge, 1.0, t)
+    assert robot.current_mode == HEAD_ONLY
+
+
+def test_a_hand_over_leaves_the_robot_standing_for_the_app_until_it_stands_still(bridge, robot):
+    bridge.set_targets("head", {0: 0.3})
+    t = run(bridge, 1.0)
+    assert robot.current_mode == HEAD_ONLY
+
+    bridge.hand_over()
+    bridge.set_targets("head", {0: -0.3})
+    t = run(bridge, 2.0, t)
+    assert bridge.operator == "hand_over"
+    assert robot.current_mode == STAND
+    published = len(robot.upper_body)
+
+    t = run(bridge, bridge_module.HANDBACK_IDLE_S - 3.0, t)
+    assert len(robot.upper_body) == published, "body language waits"
+    t = run(bridge, 2.0, t)
+    assert bridge.operator is None
+    bridge.set_targets("head", {0: -0.3})
+    run(bridge, 1.0, t)
+    assert robot.current_mode == HEAD_ONLY
+
+
 def test_a_mode_changed_outside_solarian_stops_it(bridge, robot):
     bridge.set_targets("right_arm", {3: 0.5})
     t = run(bridge, 1.0)
@@ -226,6 +311,47 @@ def test_a_mode_changed_outside_solarian_stops_it(bridge, robot):
 
     assert bridge.operator == "mode"
     assert robot.mode_requests == [UPPER_BODY]
+
+
+def test_the_robot_starting_to_walk_on_solarian_s_twist_is_not_a_takeover(bridge, robot):
+    t = 0.0
+    for _ in range(10):
+        bridge.set_twist(0.2, 0.0, 0.0)
+        t = run(bridge, PERIOD_S, t)
+    robot.current_mode = LOCOMOTION
+    for _ in range(25):
+        bridge.set_twist(0.2, 0.0, 0.0)
+        t = run(bridge, PERIOD_S, t)
+
+    assert bridge.operator is None
+    assert robot.velocities[-1] == (0.2, 0.0, 0.0)
+
+
+def test_walking_that_solarian_did_not_ask_for_is_a_takeover(bridge, robot):
+    t = run(bridge, 0.1)
+    robot.current_mode = LOCOMOTION
+    run(bridge, 0.1, t)
+
+    assert bridge.operator == "mode"
+
+
+def test_arms_and_head_wait_for_the_robot_to_stop_walking(bridge, robot):
+    t = 0.0
+    for _ in range(10):
+        bridge.set_twist(0.2, 0.0, 0.0)
+        t = run(bridge, PERIOD_S, t)
+    robot.current_mode = LOCOMOTION
+    t = run(bridge, 0.1, t)
+    bridge.set_targets("head", {0: 0.3})
+    t = run(bridge, bridge_module.STOP_STREAM_S + 1.0, t)
+    assert robot.mode_requests == []
+
+    robot.current_mode = STAND
+    run(bridge, 1.0, t)
+    assert bridge.operator is None
+    assert robot.mode_requests == [HEAD_ONLY]
+    head, _ = robot.upper_body[-1]
+    assert head[0] == pytest.approx(0.3, abs=0.01)
 
 
 def test_standing_the_robot_up_is_not_a_takeover(bridge, robot):
@@ -248,7 +374,7 @@ def test_a_person_putting_the_robot_in_stable_stand_hands_it_back(bridge, robot)
     bridge.set_targets("right_arm", {3: 0.5})
     t = run(bridge, 1.0)
     robot.input_source = "rc"
-    robot.current_mode = LOCOMOTION
+    robot.current_mode = DAMPING
     t = run(bridge, 0.5, t)
     assert bridge.operator == "rc"
 

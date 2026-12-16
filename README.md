@@ -109,10 +109,15 @@ laptop with no robot and no ROS, and the camera sees black.
   their sticks take walking at once. Mode changes are not ranked that way.
   So when the robot reports another input source taking walking, or a mode
   Solarian did not ask for, the bridge stops commanding the arms, head and
-  base and stops switching modes. The base module emits
+  base and stops switching modes, except to put the robot in stable stand
+  when a remote or app takes walking in an arm or head mode, where it cannot
+  walk. Since v0.8 the robot moves between stable stand and
+  `LOCOMOTION_DEFAULT` by itself as it starts and stops walking; that is not
+  a takeover. The base module emits
   `AgibotEvent.OPERATOR_TOOK_OVER` (`by`: `rc`, `app_proxy`, ... or `mode`).
   A person putting the robot in stable stand (`STAND_DEFAULT`) with the
-  remote or app gives Solarian the robot back, and so does sending the base
+  remote or app gives Solarian the robot back, as does the robot standing
+  still there for 30 s (`HANDBACK_IDLE_S`) after their walk, and so does sending the base
   module `AgibotAction.RESUME_CONTROL` (`CONTROL_RESUMED`). So standing it up
   after a boot or damping needs nothing on Solarian's side.
 - **Torque off does not go limp.** Disabling a module's torque stops

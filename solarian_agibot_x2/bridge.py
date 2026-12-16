@@ -11,7 +11,8 @@ one bridge, which:
   so the controller hears the stop;
 - keeps the robot in the motion mode the commands need. The head only takes
   commands in ``HEAD_ONLY`` and the arms only in ``UPPERBODY_REMOTE_SPLIT``,
-  and walking asks for stable stand. A group asks for its mode when its
+  and walking asks for stable stand, which the robot turns into
+  ``LOCOMOTION_DEFAULT`` and back by itself. A group asks for its mode when its
   module gives it a new target, not while it holds an old one, so an arm
   left raised before a walk does not pull the robot back out of walking;
 - reports the base's pose by integrating the twist it sent, since the SDK
@@ -19,9 +20,12 @@ one bridge, which:
 - yields to a person. When the robot's remote or app takes walking (the
   input source changes to one not Solarian's) or changes the motion mode
   itself, the bridge stops commanding the arms, head and base and stops
-  switching modes, until :meth:`X2Bridge.resume` or until a person puts the
-  robot in stable stand, which hands it back: that is how it is stood up
-  after a boot or damping. Walking priority alone would hand the stick to
+  switching modes (but for stable stand, when a remote or app takes walking
+  in an arm or head mode it cannot walk in), until :meth:`X2Bridge.resume`,
+  until the robot has stood still in stable stand for ``HANDBACK_IDLE_S``,
+  or until a person puts the robot in stable stand, which hands it back:
+  that is how it is stood up after a boot or damping. Walking priority
+  alone would hand the stick to
   the remote, but mode switches are not arbitrated: without this, the next
   gesture would switch the mode back under the operator.
 
@@ -83,6 +87,15 @@ ARMS_BUSY_S = 5.0
 TWIST_TIMEOUT_S = 0.3
 #: s zeros keep streaming after the twist stops.
 STOP_STREAM_S = 1.0
+#: s the robot stands still in stable stand, after a person took it, before
+#: Solarian takes it back: their walk is over.
+HANDBACK_IDLE_S = 30.0
+#: m/s (forward and sideways, each) and rad/s the X2 steps for; it shifts its
+#: weight for less but does not move.
+MIN_STEP_TWIST = np.array([0.2, 0.2, 0.1])
+#: s the X2 keeps walking after the last velocity command before it goes back
+#: to stable stand by itself.
+WALK_SETTLE_S = 2.0
 #: s a joint state may age before a read fails.
 STATE_MAX_AGE_S = 0.5
 #: s between requests for the same mode, and between reads of the mode.
@@ -144,6 +157,8 @@ class X2Bridge:
         #: modes this bridge asked for that the robot has not yet shown.
         self._seen: ControlState | None = None
         self._own_modes: set[str] = set()
+        #: Since when the robot has stood in stable stand while a person has it.
+        self._idle_since: float | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -208,6 +223,11 @@ class X2Bridge:
             self._twist = np.array([forward, lateral, angular], dtype=float)
             self._twist_now = True
 
+    def hand_over(self) -> None:
+        """Leave the robot to its remote and app, in stable stand, as if a person took it."""
+        with self._lock:
+            self._yield_to("hand_over", "handed to the remote and app")
+
     def resume(self) -> None:
         """Command the robot again after a person took it over.
 
@@ -244,12 +264,18 @@ class X2Bridge:
         control = self.transport.control_state()
         with self._lock:
             if control is not None:
-                self._watch(control)
+                self._watch(control, now)
                 # The robot's own report, every cycle: a switch's reply comes
                 # before the mode has changed, and nothing reads the mode again
                 # while a group still waits for it.
                 if control.mode and control.mode != self.mode:
                     self._mode_changed(control.mode, now)
+            if self.operator is None or self.mode != STAND:
+                self._idle_since = None
+            elif self._idle_since is None:
+                self._idle_since = now
+            elif now - self._idle_since >= HANDBACK_IDLE_S:
+                self._take_back(f"stood still {HANDBACK_IDLE_S:.0f} s after {self.operator} had it")
             for group in self._moved_now:
                 self._moved_at[group] = now
             self._moved_now.clear()
@@ -261,7 +287,15 @@ class X2Bridge:
                 self._streaming_until = -math.inf
             twist = self._twist if now - self._twist_at <= TWIST_TIMEOUT_S else np.zeros(3)
             walking = bool(np.any(twist))
-            wanted = None if self.operator is not None else self._wanted_mode(now, walking)
+            if self.operator is None:
+                wanted = self._wanted_mode(now, walking)
+            elif self.operator != "mode" and self.mode in _SERVED_BY.values():
+                # A remote or app that took walking cannot walk the robot in
+                # the arm or head mode Solarian left it in. Stable stand is a
+                # mode of Solarian's asking, so its arrival hands nothing back.
+                wanted = STAND
+            else:
+                wanted = None
             upper_body = None if self.operator is not None else self._upper_body(arms, head, dt)
             if walking:
                 self._streaming_until = now + STOP_STREAM_S
@@ -269,6 +303,10 @@ class X2Bridge:
             if stream and not self._walks_in(self.mode):
                 twist = np.zeros(3)
             if stream:
+                # What the robot does not step for is not walked, so the
+                # odometry integrated from the twist leaves it out. The
+                # margin keeps a twist at the minimum, rounded, steppable.
+                twist = np.where(np.abs(twist) >= MIN_STEP_TWIST - 1e-3, twist, 0.0)
                 self._integrate(twist, dt)
         pending = self.pending_mode_switch
         idle = pending is None or pending.done()
@@ -282,7 +320,7 @@ class X2Bridge:
         if stream:
             self.transport.send_velocity(SOURCE, *twist)
 
-    def _watch(self, control: ControlState) -> None:
+    def _watch(self, control: ControlState, now: float) -> None:
         """Yield when someone other than Solarian takes walking or changes the
         mode, and take the robot back when a person puts it in stable stand."""
         seen, self._seen = self._seen, control
@@ -293,8 +331,16 @@ class X2Bridge:
         elif control.mode and control.mode != seen.mode:
             if control.mode in self._own_modes:
                 self._own_modes.discard(control.mode)
+            elif control.mode == LOCOMOTION and seen.mode == STAND and now <= self._streaming_until:
+                # The robot's own switch: since SDK v0.8 stable stand starts
+                # walking by itself on a twist. The input source may still name
+                # a remote that went quiet, so only Solarian's twist explains it.
+                pass
             elif control.mode == STAND:
-                self._take_back(f"put in {STAND}")
+                # From walking it is the robot's own, 2 s after the stick
+                # goes quiet: the person may walk it again.
+                if seen.mode != LOCOMOTION:
+                    self._take_back(f"put in {STAND}")
             else:
                 self._yield_to("mode", f"the mode changed to {control.mode} outside Solarian")
 
@@ -302,8 +348,9 @@ class X2Bridge:
         if self.operator is not None:
             return
         logger.warning(
-            "X2: %s; Solarian stops moving the robot until a person puts it in %s, or it is resumed (`t` in agibot-ti).",
-            why, STAND,
+            "X2: %s; Solarian stops moving the robot until a person puts it in %s, it stands still there for "
+            "%.0f s, or it is resumed (`t` in agibot-ti).",
+            why, STAND, HANDBACK_IDLE_S,
         )
         self.operator = operator
 
@@ -328,6 +375,11 @@ class X2Bridge:
             return None
         if walking:
             return None if self._walks_in(mode) else STAND
+        if mode == LOCOMOTION and now <= self._streaming_until + WALK_SETTLE_S:
+            # Still stepping after Solarian's walk: the robot goes back to
+            # stable stand by itself, and refuses the arm and head modes until
+            # then (code 8); asking for stand would cut the last step short.
+            return None
         arms_moved = bool(self._moved & {"left_arm", "right_arm"})
         if arms_moved and mode != UPPER_BODY:
             return UPPER_BODY

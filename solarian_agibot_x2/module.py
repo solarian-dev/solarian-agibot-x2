@@ -97,7 +97,8 @@ class X2BaseModule(AgibotBaseModule):
     remote or app (and the bridge stops moving the arms, head and base), and
     :attr:`AgibotEvent.CONTROL_RESUMED` after
     :attr:`AgibotAction.RESUME_CONTROL`, or once a person puts the X2 in
-    stable stand. In sim nobody takes over.
+    stable stand. :attr:`AgibotAction.HAND_OVER` gives the X2 to its remote
+    and app as if a person had taken it. In sim nobody takes over.
     """
 
     execution_mode = ExecutionMode.THREAD
@@ -122,6 +123,12 @@ class X2BaseModule(AgibotBaseModule):
     def _handle_resume_control(self, action: ModuleAction, t_now: float) -> bool:
         if (bridge := self._bridge()) is not None:
             bridge.resume()
+        return True
+
+    @action_handler(AgibotAction.HAND_OVER)
+    def _handle_hand_over(self, action: ModuleAction, t_now: float) -> bool:
+        if (bridge := self._bridge()) is not None:
+            bridge.hand_over()
         return True
 
     def control_step(self):

@@ -32,3 +32,8 @@ def test_the_base_reports_a_takeover_once_and_resume_reaches_the_bridge(monkeypa
 
     assert bridge.operator is None
     assert events[-1] == (AgibotEvent.CONTROL_RESUMED, {})
+
+    base._handle_hand_over(None, 0.0)
+    base.control_step()
+
+    assert events[-1] == (AgibotEvent.OPERATOR_TOOK_OVER, {"by": "hand_over"})

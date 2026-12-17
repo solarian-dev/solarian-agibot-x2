@@ -40,6 +40,23 @@ MODE_REJECTIONS = {
     10: "no transition from the current mode",
 }
 
+#: ``McPlayerState`` values while a preset motion runs: about to play, playing,
+#: interrupting one motion for the next.
+MOTION_PLAYING = {1, 2, 3}
+#: ``McPresetMotion``: the robot's own animations, which its app and its
+#: assistant play, by the id ``McMotionStatus.motion`` reports.
+PRESET_MOTIONS = {
+    "1001": "raise hand",
+    "1002": "wave",
+    "1003": "handshake",
+    "1004": "flying kiss",
+    "1008": "clap",
+    "2001": "turn and wave",
+    "3001": "bow",
+    "3002": "thumbs up",
+    "3003": "V sign",
+}
+
 
 @dataclass
 class JointState:
@@ -57,10 +74,13 @@ class ControlState:
     ``input_source`` is the source whose walking commands the robot obeys
     (``rc`` for its remote, ``app_proxy`` for its app, ...). It stays the
     last one that moved the robot, even once that one has gone quiet.
+    ``motion`` is the id of the preset motion playing (``1002`` for a wave),
+    or empty while none is.
     """
 
     input_source: str
     mode: str
+    motion: str = ""
 
 
 class X2Transport(ABC):
@@ -114,6 +134,8 @@ class FakeTransport(X2Transport):
         self.head = JointState(np.zeros(2), np.zeros(2))
         #: Who holds walking; set it to ``rc`` to have the remote take over.
         self.input_source = ""
+        #: The preset motion playing; set it to ``1002`` to have the app wave.
+        self.motion = ""
         self.is_open = False
 
     def open(self, source, priority, timeout_ms) -> None:
@@ -152,7 +174,7 @@ class FakeTransport(X2Transport):
         return JointState(self.head.positions.copy(), self.head.velocities.copy(), time.monotonic())
 
     def control_state(self) -> ControlState | None:
-        return ControlState(self.input_source, self.current_mode)
+        return ControlState(self.input_source, self.current_mode, self.motion)
 
 
 class RclpyTransport(X2Transport):
@@ -272,7 +294,9 @@ class RclpyTransport(X2Transport):
             self._head = state
 
     def _on_common_state(self, msg) -> None:
-        state = ControlState(msg.input_source.name, msg.action_info.action_desc)
+        motion = msg.motion_status
+        playing = motion.player_state.value in MOTION_PLAYING
+        state = ControlState(msg.input_source.name, msg.action_info.action_desc, motion.motion if playing else "")
         with self._lock:
             self._control = state
 

@@ -94,11 +94,11 @@ class X2BaseModule(AgibotBaseModule):
 
     It also speaks for the whole robot about who has it: it emits
     :attr:`AgibotEvent.OPERATOR_TOOK_OVER` when a person takes the X2 with its
-    remote or app (and the bridge stops moving the arms, head and base), and
-    :attr:`AgibotEvent.CONTROL_RESUMED` after
+    remote or changes its mode (and the bridge stops moving the arms, head
+    and base), and :attr:`AgibotEvent.CONTROL_RESUMED` after
     :attr:`AgibotAction.RESUME_CONTROL`, or once a person puts the X2 in
-    stable stand. :attr:`AgibotAction.HAND_OVER` gives the X2 to its remote
-    and app as if a person had taken it. In sim nobody takes over.
+    stable stand. :attr:`AgibotAction.HAND_OVER` enters app mode, giving the
+    X2 to its app until it stands still. In sim nobody takes over.
     """
 
     execution_mode = ExecutionMode.THREAD

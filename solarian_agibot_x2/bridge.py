@@ -17,17 +17,28 @@ one bridge, which:
   left raised before a walk does not pull the robot back out of walking;
 - reports the base's pose by integrating the twist it sent, since the SDK
   publishes no odometry for the walking controller;
-- yields to a person. When the robot's remote or app takes walking (the
-  input source changes to one not Solarian's) or changes the motion mode
-  itself, the bridge stops commanding the arms, head and base and stops
-  switching modes (but for stable stand, when a remote or app takes walking
-  in an arm or head mode it cannot walk in), until :meth:`X2Bridge.resume`,
-  until the robot has stood still in stable stand for ``HANDBACK_IDLE_S``,
-  or until a person puts the robot in stable stand, which hands it back:
-  that is how it is stood up after a boot or damping. Walking priority
-  alone would hand the stick to
-  the remote, but mode switches are not arbitrated: without this, the next
-  gesture would switch the mode back under the operator.
+- keeps the robot in Solarian mode or app mode. In Solarian mode the app's
+  walking is no takeover: Solarian's input source outranks the app's while
+  it walks, and the app cannot walk the robot in an arm or head mode (it
+  still can while Solarian leaves it idle in stable stand). The app still
+  changes the mode (stand, sit, lie down), which the X2 does not arbitrate.
+  :meth:`X2Bridge.hand_over` enters app mode: the bridge leaves the robot in
+  stable stand for the app and commands nothing until it has stood still
+  there for ``HANDBACK_IDLE_S`` or :meth:`X2Bridge.resume`.
+- yields to a person otherwise. When the remote (or another source but the
+  app) takes walking, or the mode changes outside Solarian, the bridge stops
+  commanding the arms, head and base and stops switching modes (but for
+  stable stand, when the remote takes walking in an arm or head mode it
+  cannot walk in), until :meth:`X2Bridge.resume`, until the robot has stood
+  still in stable stand for ``HANDBACK_IDLE_S``, or until a person puts the
+  robot in stable stand, which hands it back: that is how it is stood up
+  after a boot or damping. Mode switches are not arbitrated: without this,
+  the next gesture would switch the mode back under the operator.
+- yields to the robot's own animations. While a preset motion the app or
+  Agibot's assistant started plays (a wave, a handshake), the bridge
+  commands nothing and asks for no mode, and takes the robot back when it
+  ends. A wave from the app while arm targets streamed has left the robot
+  refusing every mode change until a power cycle.
 
 The modules therefore run as threads of the robot process; a second process
 attaching to the robot is refused.
@@ -48,6 +59,7 @@ from solarian_agibot_x2.transport import (
     HEAD_ONLY,
     LOCOMOTION,
     MODE_REJECTIONS,
+    PRESET_MOTIONS,
     STAND,
     UPPER_BODY,
     ControlState,
@@ -67,12 +79,15 @@ GROUP_IDS = {
 }
 BASE_IDS = range(16, 19)
 
-#: Agibot asks third-party input sources for an ``sdk_`` prefix. Priority 40
-#: sits under the remote (80), the app (60) and the robot's own interaction
-#: (50), so any of them takes walking from Solarian.
+#: Agibot asks third-party input sources for an ``sdk_`` prefix. Priority 65
+#: sits over the app (60) and under the remote (80), so the remote takes
+#: walking from Solarian at any time and the app only once Solarian's last
+#: non-zero twist is ``SOURCE_TIMEOUT_MS`` old. 70 is Agibot's, for VR.
 SOURCE = "sdk_solarian"
-SOURCE_PRIORITY = 40
+SOURCE_PRIORITY = 65
 SOURCE_TIMEOUT_MS = 1000
+#: The Agibot Go app's input source.
+APP = "app_proxy"
 PERIOD_S = 0.02
 #: rad/s a published target may move, whatever the modules ask.
 MAX_JOINT_SPEED = 2.0
@@ -150,8 +165,9 @@ class X2Bridge:
         self.odometry = np.zeros(3)
         self._stepped_at: float | None = None
         self._warned_at: dict[str, float] = {}
-        #: Who took the robot from Solarian (``rc``, ``app_proxy``, ... or
-        #: ``mode`` for a mode change), until :meth:`resume`.
+        #: Who has the robot instead of Solarian: an input source (``rc``,
+        #: ...), ``mode`` for a mode change, ``motion`` for a preset motion,
+        #: or ``hand_over`` for app mode.
         self.operator: str | None = None
         #: The input source and mode last seen in the robot's state, and the
         #: modes this bridge asked for that the robot has not yet shown.
@@ -224,9 +240,9 @@ class X2Bridge:
             self._twist_now = True
 
     def hand_over(self) -> None:
-        """Leave the robot to its remote and app, in stable stand, as if a person took it."""
+        """Enter app mode: leave the robot to its app (and remote), in stable stand."""
         with self._lock:
-            self._yield_to("hand_over", "handed to the remote and app")
+            self._yield_to("hand_over", "app mode, the app drives the robot")
 
     def resume(self) -> None:
         """Command the robot again after a person took it over.
@@ -270,7 +286,8 @@ class X2Bridge:
                 # while a group still waits for it.
                 if control.mode and control.mode != self.mode:
                     self._mode_changed(control.mode, now)
-            if self.operator is None or self.mode != STAND:
+            playing = control is not None and bool(control.motion)
+            if self.operator is None or self.mode != STAND or playing:
                 self._idle_since = None
             elif self._idle_since is None:
                 self._idle_since = now
@@ -289,10 +306,15 @@ class X2Bridge:
             walking = bool(np.any(twist))
             if self.operator is None:
                 wanted = self._wanted_mode(now, walking)
+            elif playing:
+                # It refuses every mode while it plays, and those refusals
+                # would be taken for the robot locking.
+                wanted = None
             elif self.operator != "mode" and self.mode in _SERVED_BY.values():
-                # A remote or app that took walking cannot walk the robot in
-                # the arm or head mode Solarian left it in. Stable stand is a
-                # mode of Solarian's asking, so its arrival hands nothing back.
+                # The app in app mode, or a remote that took walking, cannot
+                # walk the robot in the arm or head mode Solarian left it in.
+                # Stable stand is a mode of Solarian's asking, so its arrival
+                # hands nothing back.
                 wanted = STAND
             else:
                 wanted = None
@@ -321,25 +343,41 @@ class X2Bridge:
             self.transport.send_velocity(SOURCE, *twist)
 
     def _watch(self, control: ControlState, now: float) -> None:
-        """Yield when someone other than Solarian takes walking or changes the
-        mode, and take the robot back when a person puts it in stable stand."""
+        """Yield when a source but Solarian's and the app's takes walking,
+        the mode changes outside Solarian or a preset motion plays, and take
+        the robot back when a person puts it in stable stand (outside app
+        mode) or the motion ends."""
         seen, self._seen = self._seen, control
+        if control.motion:
+            if self.operator is None:
+                logger.warning(
+                    "X2: it plays its %s animation; Solarian leaves the robot alone until it ends.",
+                    PRESET_MOTIONS.get(control.motion, f"motion {control.motion}"),
+                )
+                self.operator = "motion"
+            return
+        if self.operator == "motion":
+            self._take_back("its animation ended")
         if seen is None:
             return
-        if control.input_source != seen.input_source and control.input_source not in ("", SOURCE):
+        if control.input_source != seen.input_source and control.input_source not in ("", SOURCE, APP):
             self._yield_to(control.input_source, f"{control.input_source} took walking")
         elif control.mode and control.mode != seen.mode:
             if control.mode in self._own_modes:
                 self._own_modes.discard(control.mode)
-            elif control.mode == LOCOMOTION and seen.mode == STAND and now <= self._streaming_until:
+            elif control.mode == LOCOMOTION and seen.mode == STAND and (
+                now <= self._streaming_until or control.input_source == APP
+            ):
                 # The robot's own switch: since SDK v0.8 stable stand starts
                 # walking by itself on a twist. The input source may still name
-                # a remote that went quiet, so only Solarian's twist explains it.
+                # a remote that went quiet, so only Solarian's twist explains
+                # it, or the app's, which is not a takeover.
                 pass
             elif control.mode == STAND:
                 # From walking it is the robot's own, 2 s after the stick
-                # goes quiet: the person may walk it again.
-                if seen.mode != LOCOMOTION:
+                # goes quiet: the person may walk it again. App mode ends
+                # only when the robot stands still or is resumed.
+                if seen.mode != LOCOMOTION and self.operator != "hand_over":
                     self._take_back(f"put in {STAND}")
             else:
                 self._yield_to("mode", f"the mode changed to {control.mode} outside Solarian")
@@ -347,10 +385,11 @@ class X2Bridge:
     def _yield_to(self, operator: str, why: str) -> None:
         if self.operator is not None:
             return
+        until = "" if operator == "hand_over" else f"a person puts it in {STAND}, "
         logger.warning(
-            "X2: %s; Solarian stops moving the robot until a person puts it in %s, it stands still there for "
-            "%.0f s, or it is resumed (`t` in agibot-ti).",
-            why, STAND, HANDBACK_IDLE_S,
+            "X2: %s; Solarian stops moving the robot until %sit stands still in %s for %.0f s, "
+            "or it is resumed (`t` in agibot-ti).",
+            why, until, STAND, HANDBACK_IDLE_S,
         )
         self.operator = operator
 
@@ -375,10 +414,13 @@ class X2Bridge:
             return None
         if walking:
             return None if self._walks_in(mode) else STAND
-        if mode == LOCOMOTION and now <= self._streaming_until + WALK_SETTLE_S:
-            # Still stepping after Solarian's walk: the robot goes back to
-            # stable stand by itself, and refuses the arm and head modes until
-            # then (code 8); asking for stand would cut the last step short.
+        if mode == LOCOMOTION and (
+            now <= self._streaming_until + WALK_SETTLE_S or (self._seen is not None and self._seen.input_source == APP)
+        ):
+            # Still stepping after Solarian's walk, or the app walks it: the
+            # robot goes back to stable stand by itself, and refuses the arm
+            # and head modes until then (code 8); asking for stand would cut
+            # the last step short.
             return None
         arms_moved = bool(self._moved & {"left_arm", "right_arm"})
         if arms_moved and mode != UPPER_BODY:

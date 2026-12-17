@@ -104,22 +104,41 @@ laptop with no robot and no ROS, and the camera sees black.
   head waits while the arms have moved in the last 5 s. Nothing is switched
   while the robot is lying, hanging or damping: stand it up with its remote
   or app first.
-- **A person comes first.** Walking commands go out as the input source
-  `sdk_solarian` at priority 40, under the remote (80) and the app (60), so
-  their sticks take walking at once. Mode changes are not ranked that way.
-  So when the robot reports another input source taking walking, or a mode
-  Solarian did not ask for, the bridge stops commanding the arms, head and
-  base and stops switching modes, except to put the robot in stable stand
-  when a remote or app takes walking in an arm or head mode, where it cannot
-  walk. Since v0.8 the robot moves between stable stand and
-  `LOCOMOTION_DEFAULT` by itself as it starts and stops walking; that is not
-  a takeover. The base module emits
-  `AgibotEvent.OPERATOR_TOOK_OVER` (`by`: `rc`, `app_proxy`, ... or `mode`).
-  A person putting the robot in stable stand (`STAND_DEFAULT`) with the
-  remote or app gives Solarian the robot back, as does the robot standing
-  still there for 30 s (`HANDBACK_IDLE_S`) after their walk, and so does sending the base
-  module `AgibotAction.RESUME_CONTROL` (`CONTROL_RESUMED`). So standing it up
-  after a boot or damping needs nothing on Solarian's side.
+- **Solarian mode or app mode.** Walking commands go out as the input
+  source `sdk_solarian` at priority 65, over the app (60) and under the
+  remote (80).
+  - In Solarian mode the app's walking is not a takeover. The app cannot
+    walk the robot while Solarian walks it, nor in the arm and head modes
+    Solarian's gestures use. It still can while Solarian leaves the robot
+    idle in stable stand, since the X2 arbitrates walking only between
+    sources still sending, and Solarian does not react. The app's mode
+    changes (stand, sit, lie down) and animations still work: the X2 does
+    not rank those by source.
+  - `AgibotAction.HAND_OVER` (the voice's "modo app" in agibot-ti) enters
+    app mode: the bridge puts the robot in stable stand and commands
+    nothing (`OPERATOR_TOOK_OVER` with `by`: `hand_over`) until it has stood
+    still there for 30 s (`HANDBACK_IDLE_S`), or the base module gets
+    `AgibotAction.RESUME_CONTROL`; then `CONTROL_RESUMED`. Sitting it down
+    and standing it up again keeps app mode.
+- **The remote comes first.** When the remote takes walking (another input
+  source but the app), or the mode changes without Solarian asking, the
+  bridge stops commanding the arms, head and base and stops switching
+  modes, except to put the robot in stable stand when the remote takes
+  walking in an arm or head mode, where it cannot walk. Since v0.8 the
+  robot moves between stable stand and `LOCOMOTION_DEFAULT` by itself as it
+  starts and stops walking; that is not a takeover. The base module emits
+  `AgibotEvent.OPERATOR_TOOK_OVER` (`by`: `rc`, ... or `mode`). A person
+  putting the robot in stable stand (`STAND_DEFAULT`) with the remote or
+  app gives Solarian the robot back, as does the robot standing still there
+  for 30 s after their walk, and so does `AgibotAction.RESUME_CONTROL`. So
+  standing it up after a boot or damping needs nothing on Solarian's side.
+- **The robot's own animations come first too.** While a preset motion plays
+  (a wave or handshake from the app, or one of Agibot's assistant), the
+  bridge sends nothing and asks for no mode, and takes the robot back when
+  it ends (`OPERATOR_TOOK_OVER` with `by`: `motion`, then
+  `CONTROL_RESUMED`). A wave from the app while Solarian streamed arm
+  commands has left the robot refusing every mode change, even from the
+  app, until a power cycle.
 - **Torque off does not go limp.** Disabling a module's torque stops
   Solarian commanding it, and the robot's own controller holds the joints.
 - **Base odometry is dead reckoning** from the twist sent, because the SDK

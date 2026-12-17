@@ -18,7 +18,6 @@ from solarian.sim.mujoco_world import MujocoWorldServer
 from solarian.sim.runtime import _joint_spec
 from solarian.utils.configs import load_yaml, resolve_with_deployment
 
-from solarian_agibot.action import AgibotAction
 from solarian_agibot_x2 import X2_BODY_MJCF, X2_HEAD_MJCF, X2_LEFT_ARM_MJCF, X2_RIGHT_ARM_MJCF
 from solarian_agibot_x2 import ARM_JOINTS
 from solarian_agibot_x2.module import X2BaseModule, X2HeadModule, X2LeftArmModule, X2RightArmModule
@@ -222,7 +221,7 @@ def test_the_base_walks_its_body_twist(robot):
 
     def stream(**twist):
         return lambda: base._dispatch_action(
-            ModuleAction(action_type=AgibotAction.SET_VELOCITY, params=twist), time.monotonic()
+            ModuleAction(action_type=ActionType.SET_VELOCITY, params=twist), time.monotonic()
         )
 
     # Ramping up loses what ramping down adds, and the base keeps going for

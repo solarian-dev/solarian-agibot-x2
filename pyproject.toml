@@ -1,6 +1,6 @@
 [project]
 name = "solarian-agibot-x2"
-version = "0.2.1"
+version = "0.3.0"
 description = "Agibot X2 Ultra humanoid for Solarian: arms, head and walking base, its MuJoCo models, and the bridge to its ROS 2 SDK"
 authors = [
     {name = "Raul Garreta", email = "raul@solarian.dev"}

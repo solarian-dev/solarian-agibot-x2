@@ -8,7 +8,7 @@ drives the real robot through its ROS 2 SDK.
 
 from pathlib import Path
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 #: Pelvis, legs, waist and torso on planar base joints; ``torso`` site.

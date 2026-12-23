@@ -121,11 +121,11 @@ def test_the_player_recentres_on_its_delay_in_silence():
     player.write(bytes(6400))
     clock.now += 0.15
 
-    assert player.write(bytes(3200), silent=True) == pytest.approx(0.15), "50 ms left, 150 ms added"
-    assert len(published[-1]) == 2 * (2400 + 1600)
+    assert player.write(bytes(3200), silent=True) == pytest.approx(0.1), "150 ms short: the pause doubles, no more"
+    assert len(published[-1]) == 2 * (1600 + 1600)
     assert player.write(bytes(3200)) == 0.0, "speech is never stretched"
     assert player.write(bytes(3200), silent=True) == pytest.approx(-0.1), "too much queued: dropped"
-    assert player.buffered_s == pytest.approx(0.4)
+    assert player.buffered_s == pytest.approx(0.35)
 
 
 def test_the_player_sends_no_silence_once_the_speech_is_heard():

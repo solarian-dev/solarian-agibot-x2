@@ -342,7 +342,7 @@ def jpeg(height, width):
 def test_the_camera_decodes_and_rotates_the_latest_frame(monkeypatch):
     monkeypatch.setattr("solarian.core.optical_remap.finish_camera_frame", lambda frame, cfg: frame)
     bus = camera_bus(rotation=90)
-    bus.push(jpeg(48, 64))
+    bus.latest.push(jpeg(48, 64))
 
     frame = bus.read(ImageData, ["camera"])["camera"]
 
@@ -352,7 +352,7 @@ def test_the_camera_decodes_and_rotates_the_latest_frame(monkeypatch):
 def test_a_large_frame_is_decoded_at_the_smallest_scale_that_covers_the_configured_size(monkeypatch):
     monkeypatch.setattr("solarian.core.optical_remap.finish_camera_frame", lambda frame, cfg: frame)
     bus = camera_bus(width=160, height=100)
-    bus.push(jpeg(480, 640))
+    bus.latest.push(jpeg(480, 640))
 
     first = bus.read(ImageData, ["camera"])["camera"]
     second = bus.read(ImageData, ["camera"])["camera"]
@@ -361,10 +361,29 @@ def test_a_large_frame_is_decoded_at_the_smallest_scale_that_covers_the_configur
     assert second.shape == (120, 160, 3)
 
 
-def test_a_camera_that_stopped_sending_fails_the_read(monkeypatch):
-    bus = camera_bus()
-    bus.push(jpeg(8, 8))
-    monkeypatch.setattr(time, "monotonic", lambda: bus._jpeg_at + 5.0)
+def test_a_camera_that_stops_sending_shows_black_and_comes_back(monkeypatch, caplog):
+    monkeypatch.setattr("solarian.core.optical_remap.finish_camera_frame", lambda frame, cfg: frame)
+    caplog.set_level("INFO")
+    bus = camera_bus(width=64, height=48)
+    clock = types.SimpleNamespace(now=time.monotonic())
+    monkeypatch.setattr(time, "monotonic", lambda: clock.now)
+    bus.latest.push(jpeg(48, 64))
+    assert bus.read(ImageData, ["camera"])["camera"].any()
 
-    with pytest.raises(ConnectionError, match="sent nothing"):
-        bus.read(ImageData, ["camera"])
+    for _ in range(3):
+        clock.now += 2.0
+        frame = bus.read(ImageData, ["camera"])["camera"]
+        assert frame.shape == (48, 64, 3) and not frame.any()
+    assert caplog.text.count("sent nothing") == 1, "one warning for a gap, not one per frame"
+
+    bus.latest.push(jpeg(48, 64))
+    assert bus.read(ImageData, ["camera"])["camera"].any()
+    assert "sends images again, after 4.0 s" in caplog.text
+
+
+@pytest.mark.parametrize("data", [b"", b"not a jpeg"])
+def test_a_broken_image_shows_black(monkeypatch, data):
+    monkeypatch.setattr("solarian.core.optical_remap.finish_camera_frame", lambda frame, cfg: frame)
+    bus = camera_bus(width=64, height=48)
+    bus.latest.push(data)
+    assert not bus.read(ImageData, ["camera"])["camera"].any()

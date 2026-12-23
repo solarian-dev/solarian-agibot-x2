@@ -39,6 +39,11 @@ one bridge, which:
   commands nothing and asks for no mode, and takes the robot back when it
   ends. A wave from the app while arm targets streamed has left the robot
   refusing every mode change until a power cycle.
+- stops the robot when told to (:meth:`X2Bridge.stop_motion`), whoever moves
+  it: it drops Solarian's own movements, asks for stable stand, and then
+  commands nothing until :meth:`X2Bridge.resume` or :meth:`X2Bridge.hand_over`.
+  Stable stand is the only mode it asks for: damping and zero torque would
+  drop the robot.
 
 The modules therefore run as threads of the robot process; a second process
 attaching to the robot is refused.
@@ -55,10 +60,26 @@ import time
 
 import numpy as np
 
+from solarian_agibot.bridge import slow_down
+from solarian_agibot.operator import (
+    STOP_FULL_BODY,
+    STOP_NOT_UPRIGHT,
+    STOP_REFUSED,
+    STOP_UNCONFIRMED,
+    STOPPED,
+    StopOutcome,
+)
 from solarian_agibot_x2.transport import (
+    DAMPING,
     HEAD_ONLY,
+    JOINT_STAND,
     LOCOMOTION,
     MODE_REJECTIONS,
+    PASSIVE,
+    DANCE_ENDING,
+    POSTURE_STANDING,
+    POSTURE_UNKNOWN,
+    POSTURES_DANCED,
     PRESET_MOTIONS,
     STAND,
     UPPER_BODY,
@@ -104,7 +125,7 @@ TWIST_TIMEOUT_S = 0.3
 STOP_STREAM_S = 1.0
 #: s the robot stands still in stable stand, after a person took it, before
 #: Solarian takes it back: their walk is over.
-HANDBACK_IDLE_S = 30.0
+HANDBACK_IDLE_S = 60.0
 #: m/s (forward and sideways, each) and rad/s the X2 steps for; it shifts its
 #: weight for less but does not move.
 MIN_STEP_TWIST = np.array([0.2, 0.2, 0.1])
@@ -116,6 +137,17 @@ STATE_MAX_AGE_S = 0.5
 #: s between requests for the same mode, and between reads of the mode.
 MODE_RETRY_S = 2.0
 MODE_READ_S = 1.0
+#: How many times a stop asks for stable stand, and s between them. Few: a
+#: robot that keeps refusing needs a person, not more requests.
+STOP_ASKS = 3
+STOP_RETRY_S = 1.0
+#: s the robot is seen standing with nothing playing before a stop is said to
+#: be done, and s after which it is given up on. A walk of Solarian's own takes
+#: up to 0.6 s to brake and WALK_SETTLE_S to reach stable stand.
+STOP_STEADY_S = 0.5
+STOP_CONFIRM_S = 8.0
+#: s a report of the robot's (10 Hz) may age before a stop is not judged on it.
+REPORT_MAX_AGE_S = 0.5
 #: SetMcAction's "a motion is playing". Refused this many times in a row, with
 #: no mode change between, the robot is locked: an animation that never ends
 #: holds the motion controller until a power cycle.
@@ -167,7 +199,7 @@ class X2Bridge:
         self._warned_at: dict[str, float] = {}
         #: Who has the robot instead of Solarian: an input source (``rc``,
         #: ...), ``mode`` for a mode change, ``motion`` for a preset motion,
-        #: or ``hand_over`` for app mode.
+        #: ``hand_over`` for app mode, or ``stopped`` after :meth:`stop_motion`.
         self.operator: str | None = None
         #: The input source and mode last seen in the robot's state, and the
         #: modes this bridge asked for that the robot has not yet shown.
@@ -175,6 +207,23 @@ class X2Bridge:
         self._own_modes: set[str] = set()
         #: Since when the robot has stood in stable stand while a person has it.
         self._idle_since: float | None = None
+        #: How the last stop ended; None while it is under way.
+        self.stop_outcome: StopOutcome | None = None
+        self._stop_full_body = False
+        #: Cycle time the stop started, None until its first cycle.
+        self._stopped_at: float | None = None
+        self._stop_ask_at = -math.inf
+        self._stop_asks = 0
+        self._stop_code = 0
+        self._steady_since: float | None = None
+        #: rad, by group and index: what its module wanted when the robot was
+        #: stopped, or asked since. It may go on writing it, which after a
+        #: resume is not a request to go back there.
+        self._dropped: dict[str, dict[int, float]] = {group: {} for group in GROUP_IDS}
+        # Its own thread: a mode change waiting for its answer must not hold up a stop.
+        self._stop_pool = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="x2-stop")
+        #: The stop's request for stable stand under way, if any.
+        self.pending_stop: concurrent.futures.Future | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -195,6 +244,7 @@ class X2Bridge:
         if self._streaming_until > -math.inf:
             self.transport.send_velocity(SOURCE, 0.0, 0.0, 0.0)
         self._mode_pool.shutdown(wait=True)
+        self._stop_pool.shutdown(wait=True)
         self.transport.close()
 
     def _run(self) -> None:
@@ -225,6 +275,14 @@ class X2Bridge:
         """Joint targets in radians, by index within the group."""
         measured = self.positions(group)
         with self._lock:
+            dropped = self._dropped[group]
+            if self.operator == STOPPED:
+                dropped.update(targets)
+                return
+            if dropped:
+                if all(abs(value - dropped.get(index, math.inf)) <= MOVE_RAD for index, value in targets.items()):
+                    return
+                dropped.clear()
             current = measured if self._targets[group] is None else self._targets[group]
             new = current.copy()
             for index, value in targets.items():
@@ -236,13 +294,37 @@ class X2Bridge:
 
     def set_twist(self, forward: float, lateral: float, angular: float) -> None:
         with self._lock:
+            if self.operator == STOPPED:
+                return
             self._twist = np.array([forward, lateral, angular], dtype=float)
             self._twist_now = True
 
     def hand_over(self) -> None:
         """Enter app mode: leave the robot to its app (and remote), in stable stand."""
         with self._lock:
+            if self.operator == STOPPED:
+                self.operator = None
             self._yield_to("hand_over", "app mode, the app drives the robot")
+
+    def stop_motion(self, full_body: bool = False) -> None:
+        """Stop the robot, whoever moves it, and keep it standing until :meth:`resume` or :meth:`hand_over`.
+
+        :attr:`stop_outcome` says how it ended. ``full_body`` also asks for
+        stable stand during a full-body motion, which Agibot does not say
+        ends standing; without it such a motion plays to its end. Someone at
+        the remote or app can still walk the robot afterwards.
+        """
+        with self._lock:
+            logger.warning("X2: told to stop (%s had it); it stays still until resumed or handed over", self.operator or "Solarian")
+            for group, target in self._targets.items():
+                if target is not None:
+                    self._dropped[group] = dict(enumerate(target))
+                self._targets[group] = None
+                self._sent[group] = None
+            self.operator = STOPPED
+            self.stop_outcome = None
+            self._stop_full_body = full_body
+            self._stopped_at = None
 
     def resume(self) -> None:
         """Command the robot again after a person took it over.
@@ -280,6 +362,14 @@ class X2Bridge:
         control = self.transport.control_state()
         with self._lock:
             if control is not None:
+                if control != self._seen:
+                    logger.info(
+                        "X2 reports %s: %s; motion %r type %d, posture %d, uninterruptible %s, walking input %r",
+                        control.mode,
+                        "a full-body motion" if control.full_body else "an arm motion" if control.playing else "no motion",
+                        control.motion, control.motion_type, control.posture, control.uninterruptible,
+                        control.input_source,
+                    )
                 self._watch(control, now)
                 # The robot's own report, every cycle: a switch's reply comes
                 # before the mode has changed, and nothing reads the mode again
@@ -287,7 +377,7 @@ class X2Bridge:
                 if control.mode and control.mode != self.mode:
                     self._mode_changed(control.mode, now)
             playing = control is not None and bool(control.motion)
-            if self.operator is None or self.mode != STAND or playing:
+            if self.operator in (None, STOPPED) or self.mode != STAND or playing:
                 self._idle_since = None
             elif self._idle_since is None:
                 self._idle_since = now
@@ -298,7 +388,13 @@ class X2Bridge:
             self._moved_now.clear()
             if self._twist_now:
                 self._twist_at, self._twist_now = now, False
-            if self.operator is not None:
+            if self.operator == STOPPED:
+                if now - self._twist_at > TWIST_TIMEOUT_S:
+                    self._twist = np.zeros(3)
+                self._twist = slow_down(self._twist, dt)
+                self._twist_at = now
+                self._moved.clear()
+            elif self.operator is not None:
                 self._twist = np.zeros(3)
                 self._moved.clear()
                 self._streaming_until = -math.inf
@@ -306,6 +402,10 @@ class X2Bridge:
             walking = bool(np.any(twist))
             if self.operator is None:
                 wanted = self._wanted_mode(now, walking)
+            elif self.operator == STOPPED:
+                wanted = None
+                if self.stop_outcome is None:
+                    self._judge_stop(control, now)
             elif playing:
                 # It refuses every mode while it plays, and those refusals
                 # would be taken for the robot locking.
@@ -377,10 +477,80 @@ class X2Bridge:
                 # From walking it is the robot's own, 2 s after the stick
                 # goes quiet: the person may walk it again. App mode ends
                 # only when the robot stands still or is resumed.
-                if seen.mode != LOCOMOTION and self.operator != "hand_over":
+                if seen.mode != LOCOMOTION and self.operator not in ("hand_over", STOPPED):
                     self._take_back(f"put in {STAND}")
             else:
                 self._yield_to("mode", f"the mode changed to {control.mode} outside Solarian")
+
+    def _judge_stop(self, control: ControlState | None, now: float) -> None:
+        """One cycle of a stop: ask for stable stand if that is safe, and settle its outcome. Call under ``_lock``."""
+        if self._stopped_at is None:
+            self._stopped_at = now
+            self._stop_asks, self._stop_code, self._steady_since = 0, 0, None
+            # Solarian's own walk brakes and ends in stable stand by itself;
+            # asking for it sooner would cut the last step short.
+            own_walk = now <= self._streaming_until
+            self._stop_ask_at = now + (WALK_SETTLE_S + STOP_RETRY_S if own_walk else 0.0)
+        late = now - self._stopped_at > STOP_CONFIRM_S
+        if control is None or time.monotonic() - control.at > REPORT_MAX_AGE_S:
+            # Not asked blind: the robot may be on the floor.
+            self._steady_since = None
+            if late:
+                self._end_stop(STOP_UNCONFIRMED)
+            return
+        full_body = control.full_body
+        on_its_feet = {POSTURE_STANDING, POSTURE_UNKNOWN} | (POSTURES_DANCED if full_body else set())
+        if control.posture not in on_its_feet or control.mode in (PASSIVE, DAMPING):
+            self._end_stop(STOP_NOT_UPRIGHT)
+            return
+        ending = control.mode == DANCE_ENDING
+        if full_body and not ending and not self._stop_full_body:
+            self._end_stop(STOP_FULL_BODY)
+            return
+        busy = control.playing or full_body or control.uninterruptible
+        if control.posture == POSTURE_STANDING and control.mode in (STAND, JOINT_STAND) and not busy:
+            if self._steady_since is None:
+                self._steady_since = now
+            elif now - self._steady_since >= STOP_STEADY_S:
+                logger.info("X2: stopped, standing in %s", control.mode)
+                self.stop_outcome = StopOutcome(standing=True)
+            return
+        self._steady_since = None
+        if late:
+            self._end_stop(STOP_REFUSED if self._stop_code else STOP_UNCONFIRMED)
+            return
+        if control.uninterruptible or ending:
+            return
+        if control.posture != POSTURE_STANDING and (full_body or control.mode not in AUTO_MODES):
+            # It may be hanging from its frame, or off balance mid-motion.
+            return
+        asking = self.pending_stop is not None and not self.pending_stop.done()
+        if asking or self._stop_asks >= STOP_ASKS or now < self._stop_ask_at:
+            return
+        self._stop_asks += 1
+        self._stop_ask_at = now + STOP_RETRY_S
+        self.pending_stop = self._stop_pool.submit(self._ask_to_stand)
+
+    def _end_stop(self, reason: str) -> None:
+        logger.warning("X2: not seen standing still after the stop: %s", reason)
+        self.stop_outcome = StopOutcome(standing=False, reason=reason)
+
+    def _ask_to_stand(self) -> None:
+        # Two attempts, not eight: one re-sent for seconds could land after
+        # the robot stopped being upright.
+        logger.info("X2: asking for %s to stop it", STAND)
+        try:
+            code = self._ask_mode(STAND, attempts=2)
+        except Exception as exc:  # noqa: BLE001 - the stop asks again, and says so if it never gets through
+            logger.warning("X2: no answer to the stop's request for %s: %s", STAND, exc)
+            return
+        self._stop_code = code
+        if code:
+            logger.warning(
+                "X2 refused %s for a stop: %s (code %d)", STAND, MODE_REJECTIONS.get(code, "see the SDK docs"), code
+            )
+        else:
+            logger.info("X2 accepted %s for a stop", STAND)
 
     def _yield_to(self, operator: str, why: str) -> None:
         if self.operator is not None:
@@ -501,11 +671,11 @@ class X2Bridge:
             logger.warning("X2 refused %s: %s (code %d)", mode, MODE_REJECTIONS.get(code, "see the SDK docs"), code)
         self._read_mode()
 
-    def _ask_mode(self, mode: str) -> int:
+    def _ask_mode(self, mode: str, attempts: int = 8) -> int:
         """Request ``mode``, marked as Solarian's so its arrival is not taken for a person's."""
         with self._lock:
             self._own_modes.add(mode)
-        code = self.transport.set_mode(mode, SOURCE)
+        code = self.transport.set_mode(mode, SOURCE, attempts=attempts)
         if code:
             with self._lock:
                 self._own_modes.discard(mode)

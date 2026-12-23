@@ -8,6 +8,7 @@ and its joints go where the active mode lets them be commanded.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -27,6 +28,11 @@ LOCOMOTION = "LOCOMOTION_DEFAULT"
 HEAD_ONLY = "HEAD_ONLY"
 UPPER_BODY = "UPPERBODY_REMOTE_SPLIT"
 
+#: The modes above. The robot reporting any other is playing something of its
+#: own: ``motion_status`` is documented for the upper limbs only, so a
+#: full-body motion may show nowhere but here.
+MODES = {PASSIVE, DAMPING, JOINT_STAND, STAND, LOCOMOTION, HEAD_ONLY, UPPER_BODY}
+
 #: ``SetMcAction`` result codes worth naming in a log line.
 MODE_REJECTIONS = {
     2: "invalid request",
@@ -38,11 +44,28 @@ MODE_REJECTIONS = {
     8: "the robot is moving",
     9: "a motion is playing",
     10: "no transition from the current mode",
+    # The SDK calls it data collection; the X2 answers it during a LinkCraft dance.
+    109: "a motion is playing",
 }
 
 #: ``McPlayerState`` values while a preset motion runs: about to play, playing,
 #: interrupting one motion for the next.
 MOTION_PLAYING = {1, 2, 3}
+#: ``McMotionType`` of an animation, which moves the arms, head or waist while
+#: the robot keeps its balance. The others (mimic, foundation) are full-body.
+ANIMATION = 1
+#: ``McActionStatus`` of a mode change that must not be interrupted.
+UNINTERRUPTIBLE = 300
+#: ``McBodyPoseStatus`` of unknown and of standing; the others are lying,
+#: sitting, squatting and falling.
+POSTURE_UNKNOWN = 0
+POSTURE_STANDING = 1
+#: Sitting and squatting. A dance is reported as these for seconds at a time
+#: with the robot on its feet, so during one they do not mean it is down.
+POSTURES_DANCED = {4, 5}
+#: The mode the robot goes through by itself, for under 2 s, from the end of a
+#: LinkCraft dance (``BMIMIC``) to stable stand. Seen on the robot, undocumented.
+DANCE_ENDING = "BMIMIC_STEP"
 #: ``McPresetMotion``: the robot's own animations, which its app and its
 #: assistant play, by the id ``McMotionStatus.motion`` reports.
 PRESET_MOTIONS = {
@@ -75,12 +98,25 @@ class ControlState:
     (``rc`` for its remote, ``app_proxy`` for its app, ...). It stays the
     last one that moved the robot, even once that one has gone quiet.
     ``motion`` is the id of the preset motion playing (``1002`` for a wave),
-    or empty while none is.
+    or empty while none is. ``playing`` is whether one plays, its id known or
+    not, ``motion_type`` its ``McMotionType``, ``posture`` the
+    ``McBodyPoseStatus`` and ``uninterruptible`` whether the robot is in a
+    change of mode that must not be cut. ``at`` is when the report arrived.
     """
 
     input_source: str
     mode: str
     motion: str = ""
+    playing: bool = False
+    motion_type: int = 0
+    posture: int = POSTURE_UNKNOWN
+    uninterruptible: bool = False
+    at: float = field(default_factory=time.monotonic, compare=False)
+
+    @property
+    def full_body(self) -> bool:
+        """Whether the robot plays a motion of its own that may move its legs."""
+        return (self.playing and self.motion_type != ANIMATION) or self.mode not in MODES
 
 
 class X2Transport(ABC):
@@ -96,8 +132,11 @@ class X2Transport(ABC):
         """The motion mode now in effect, e.g. ``STAND_DEFAULT``."""
 
     @abstractmethod
-    def set_mode(self, mode: str, source: str) -> int:
-        """Ask for a motion mode; 0 if accepted, else the SDK's rejection code."""
+    def set_mode(self, mode: str, source: str, attempts: int = 8) -> int:
+        """Ask for a motion mode; 0 if accepted, else the SDK's rejection code.
+
+        Unanswered, it is asked again up to ``attempts`` times in all.
+        """
 
     @abstractmethod
     def send_upper_body(self, source: str, head: Sequence[float], arms: Sequence[float]) -> None:
@@ -136,6 +175,12 @@ class FakeTransport(X2Transport):
         self.input_source = ""
         #: The preset motion playing; set it to ``1002`` to have the app wave.
         self.motion = ""
+        #: The rest of its reports, as :class:`ControlState` has them.
+        self.motion_type = ANIMATION
+        self.posture = POSTURE_STANDING
+        self.uninterruptible = False
+        #: Whether the reports stopped arriving.
+        self.silent = False
         self.is_open = False
 
     def open(self, source, priority, timeout_ms) -> None:
@@ -148,7 +193,7 @@ class FakeTransport(X2Transport):
     def mode(self) -> str:
         return self.current_mode
 
-    def set_mode(self, mode, source) -> int:
+    def set_mode(self, mode, source, attempts=8) -> int:
         self.mode_requests.append(mode)
         code = self.refuse.get(mode, 0)
         if code == 0:
@@ -174,7 +219,11 @@ class FakeTransport(X2Transport):
         return JointState(self.head.positions.copy(), self.head.velocities.copy(), time.monotonic())
 
     def control_state(self) -> ControlState | None:
-        return ControlState(self.input_source, self.current_mode, self.motion)
+        return ControlState(
+            self.input_source, self.current_mode, self.motion, playing=bool(self.motion),
+            motion_type=self.motion_type if self.motion else 0, posture=self.posture,
+            uninterruptible=self.uninterruptible, at=-math.inf if self.silent else time.monotonic(),
+        )
 
 
 class RclpyTransport(X2Transport):
@@ -241,7 +290,7 @@ class RclpyTransport(X2Transport):
         request = GetMcAction.Request()
         return ros.call(self._get_mode, request, request.request.header).info.action_desc
 
-    def set_mode(self, mode, source) -> int:
+    def set_mode(self, mode, source, attempts=8) -> int:
         from aimdk_msgs.msg import McActionCommand
         from aimdk_msgs.srv import SetMcAction
 
@@ -251,7 +300,7 @@ class RclpyTransport(X2Transport):
         request.source = source
         request.command = McActionCommand()
         request.command.action_desc = mode
-        return int(ros.call(self._set_mode, request, request.header).response.header.code)
+        return int(ros.call(self._set_mode, request, request.header, attempts=attempts).response.header.code)
 
     def send_upper_body(self, source, head, arms) -> None:
         from aimdk_msgs.msg import UpperBodyCommandArray
@@ -296,7 +345,15 @@ class RclpyTransport(X2Transport):
     def _on_common_state(self, msg) -> None:
         motion = msg.motion_status
         playing = motion.player_state.value in MOTION_PLAYING
-        state = ControlState(msg.input_source.name, msg.action_info.action_desc, motion.motion if playing else "")
+        # The two the SDK on the robot may lack, being older than the docs they
+        # come from: an error here would end the thread every report arrives on.
+        motion_type, posture = getattr(motion, "type", None), getattr(msg, "body_status", None)
+        state = ControlState(
+            msg.input_source.name, msg.action_info.action_desc, motion.motion if playing else "", playing=playing,
+            motion_type=0 if motion_type is None else motion_type.value,
+            posture=POSTURE_UNKNOWN if posture is None else posture.value,
+            uninterruptible=msg.action_info.status.value == UNINTERRUPTIBLE,
+        )
         with self._lock:
             self._control = state
 

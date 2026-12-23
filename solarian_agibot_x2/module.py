@@ -13,7 +13,7 @@ from solarian.core.execution import ExecutionMode
 from solarian.core.ik import CartesianIKActuator, MinkIK
 from solarian_agibot.action import AgibotAction
 from solarian_agibot.base import AgibotBaseModule
-from solarian_agibot.event import AgibotEvent
+from solarian_agibot.operator import OperatorEvents
 from solarian_agibot_x2 import (
     ARM_JOINTS,
     HEAD_JOINTS,
@@ -22,7 +22,6 @@ from solarian_agibot_x2 import (
     X2_RIGHT_ARM_MJCF,
 )
 from solarian_agibot_x2.actuator import X2BaseAxis, X2Joint
-from solarian_agibot_x2.bridge import X2Bridge
 from solarian_agibot_x2.bus import X2Bus
 
 
@@ -89,7 +88,7 @@ class X2HeadModule(ArmModule):
     )
 
 
-class X2BaseModule(AgibotBaseModule):
+class X2BaseModule(OperatorEvents, AgibotBaseModule):
     """The X2's walking base: its planar pose in the odometry frame, commanded by twist.
 
     It also speaks for the whole robot about who has it: it emits
@@ -98,46 +97,19 @@ class X2BaseModule(AgibotBaseModule):
     and base), and :attr:`AgibotEvent.CONTROL_RESUMED` after
     :attr:`AgibotAction.RESUME_CONTROL`, or once a person puts the X2 in
     stable stand. :attr:`AgibotAction.HAND_OVER` enters app mode, giving the
-    X2 to its app until it stands still. In sim nobody takes over.
+    X2 to its app until it stands still, and :attr:`AgibotAction.STOP_MOTION`
+    stops it, whoever moves it. In sim nobody takes over.
     """
 
     execution_mode = ExecutionMode.THREAD
+    bridge_bus_class = X2Bus
 
     x = X2BaseAxis()
     y = X2BaseAxis()
     yaw = X2BaseAxis()
 
-    def __init__(self, cfg=None, name=None, observation_buffer=None, action_queue=None):
-        super().__init__(cfg, name, observation_buffer, action_queue)
-        #: The bridge's ``operator`` as last reported in an event.
-        self.reported_operator: str | None = None
-
-    def _bridge(self) -> X2Bridge | None:
-        """The X2's bridge, or None in sim, where the axes are on another bus."""
-        for bus in self.module_bus.component_bus_by_port.values():
-            if isinstance(bus, X2Bus) and bus.is_connected:
-                return bus.bridge
-        return None
-
-    @action_handler(AgibotAction.RESUME_CONTROL)
-    def _handle_resume_control(self, action: ModuleAction, t_now: float) -> bool:
-        if (bridge := self._bridge()) is not None:
-            bridge.resume()
-        return True
-
     @action_handler(AgibotAction.HAND_OVER)
     def _handle_hand_over(self, action: ModuleAction, t_now: float) -> bool:
-        if (bridge := self._bridge()) is not None:
+        if (bridge := self.bridge()) is not None:
             bridge.hand_over()
         return True
-
-    def control_step(self):
-        super().control_step()
-        bridge = self._bridge()
-        if bridge is None or bridge.operator == self.reported_operator:
-            return
-        operator, self.reported_operator = bridge.operator, bridge.operator
-        if operator is None:
-            self.emit(AgibotEvent.CONTROL_RESUMED)
-        else:
-            self.emit(AgibotEvent.OPERATOR_TOOK_OVER, by=operator)

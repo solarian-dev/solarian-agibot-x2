@@ -12,7 +12,8 @@ renders its ``sim:`` camera like any other.
 
 from __future__ import annotations
 
-import threading
+import logging
+import math
 import time
 from typing import Any, Dict
 
@@ -24,20 +25,22 @@ from solarian.core.configs import ModuleConfig
 from solarian.core.data import Data, ImageData
 from solarian.core.execution import ExecutionMode
 from solarian.core.module import Module
+from solarian_agibot.camera import LatestFrame, rotate
 
-#: s a read waits for the first frame before it fails.
-FIRST_FRAME_TIMEOUT_S = 3.0
-#: s without a new frame before a read fails.
-STALE_FRAME_S = 1.0
+logger = logging.getLogger(__name__)
+
+#: s between warnings while the camera sends nothing.
+WARN_EVERY_S = 10.0
 
 
 class X2CameraBus(CameraBus):
     def __init__(self, port: str, components: Dict[str, Camera], calibration=None):
         super().__init__(port, components, calibration)
         self.transport_name, self.sensor = port.split(":", 1)
-        self._frame = threading.Condition()
-        self._jpeg: bytes | None = None
-        self._jpeg_at = -float("inf")
+        self.latest = LatestFrame()
+        #: Since when reads have found no usable frame, None while they do.
+        self._lost_at: float | None = None
+        self._warned_at = -math.inf
         self._subscription = None
         self._connected = False
         #: The JPEG is decoded at 1/scale, the most that still covers the configured size.
@@ -60,7 +63,7 @@ class X2CameraBus(CameraBus):
             self._subscription = ros.shared_node().create_subscription(
                 CompressedImage,
                 f"/aima/hal/sensor/{self.sensor}/rgb_image/compressed",
-                lambda msg: self.push(bytes(msg.data)),
+                lambda msg: self.latest.push(bytes(msg.data)),
                 ros.qos(reliable=True, depth=2),
             )
         self._connected = True
@@ -68,45 +71,50 @@ class X2CameraBus(CameraBus):
     def disconnect(self):
         self._connected = False
 
-    def push(self, jpeg: bytes) -> None:
-        """A new compressed frame from the camera."""
-        with self._frame:
-            self._jpeg = jpeg
-            self._jpeg_at = time.monotonic()
-            self._frame.notify_all()
-
     def read(self, data_type: type[Data], component_names: list[str], normalize: bool = True) -> Dict[str, Any]:
-        import cv2
+        """The latest frame, or a black one while the camera sends none.
 
+        The robot goes without its camera rather than stop: a module that
+        raises ends the robot's process, and with it the voice's "detenete".
+        """
         if not issubclass(data_type, ImageData):
             raise ValueError(f"X2CameraBus only supports ImageData, got {data_type}")
-        if self.transport_name == "fake":
-            cfg = next(iter(self.components.values())).cfg
-            self.push(cv2.imencode(".jpg", np.zeros((cfg.height, cfg.width, 3), dtype=np.uint8))[1].tobytes())
-        with self._frame:
-            if self._jpeg is None and not self._frame.wait_for(
-                lambda: self._jpeg is not None, timeout=FIRST_FRAME_TIMEOUT_S
-            ):
-                raise ConnectionError(f"no image from the X2's {self.port} camera in {FIRST_FRAME_TIMEOUT_S:.0f} s")
-            jpeg, age = self._jpeg, time.monotonic() - self._jpeg_at
-        if age > STALE_FRAME_S:
-            raise ConnectionError(f"the X2's {self.port} camera sent nothing for {age:.1f} s")
         name = next(iter(self.components))
         cfg = self.components[name].cfg
+        try:
+            frame, age = self._read_frame(cfg)
+            if self._lost_at is not None:
+                logger.info("The X2's %s camera sends images again, after %.1f s", self.port, time.monotonic() - self._lost_at)
+                self._lost_at = None
+        except ConnectionError as exc:
+            now = time.monotonic()
+            if self._lost_at is None:
+                self._lost_at, self._warned_at = now, -math.inf
+            if now - self._warned_at > WARN_EVERY_S:
+                self._warned_at = now
+                logger.warning("%s; sending black frames until it does", exc)
+            frame, age = np.zeros((cfg.height, cfg.width, 3), dtype=np.uint8), 0.0
+        self.measured_capture_age = age
+        return {name: self.archive_and_finish(name, frame, cfg)}
+
+    def _read_frame(self, cfg) -> tuple[np.ndarray, float]:
+        """The camera's latest frame, decoded and rotated, and its age in s."""
+        import cv2
+
+        if self.transport_name == "fake":
+            return np.zeros((cfg.height, cfg.width, 3), dtype=np.uint8), 0.0
+        jpeg, age = self.latest.get(f"the X2's {self.port} camera")
         reduced = {1: cv2.IMREAD_COLOR, 2: cv2.IMREAD_REDUCED_COLOR_2, 4: cv2.IMREAD_REDUCED_COLOR_4, 8: cv2.IMREAD_REDUCED_COLOR_8}
-        frame = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), reduced[self._scale or 1])
+        # imdecode raises on no bytes at all, and returns None on a broken image.
+        frame = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), reduced[self._scale or 1]) if jpeg else None
         if frame is None:
-            raise ValueError(f"the X2's {self.port} camera sent an image that is not a JPEG")
+            raise ConnectionError(f"the X2's {self.port} camera sent an image that is not a JPEG")
         if self._scale is None:
             # A 5 MP frame at full size costs the Orin tens of ms per decode.
             wide, tall = (cfg.height, cfg.width) if cfg.rotation in (90, -90) else (cfg.width, cfg.height)
             height, width = frame.shape[:2]
             self._scale = max((s for s in reduced if width // s >= wide and height // s >= tall), default=1)
-        rotations = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, -90: cv2.ROTATE_90_COUNTERCLOCKWISE}
-        if cfg.rotation in rotations:
-            frame = cv2.rotate(frame, rotations[cfg.rotation])
-        self.measured_capture_age = age
-        return {name: self.archive_and_finish(name, frame, cfg)}
+        return rotate(frame, cfg.rotation), age
 
     def is_calibrated(self) -> bool:
         return True

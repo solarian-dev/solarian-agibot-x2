@@ -119,9 +119,25 @@ laptop with no robot and no ROS, and the camera sees black.
   - `AgibotAction.HAND_OVER` (the voice's "modo app" in agibot-ti) enters
     app mode: the bridge puts the robot in stable stand and commands
     nothing (`OPERATOR_TOOK_OVER` with `by`: `hand_over`) until it has stood
-    still there for 30 s (`HANDBACK_IDLE_S`), or the base module gets
+    still there for a minute (`HANDBACK_IDLE_S`), or the base module gets
     `AgibotAction.RESUME_CONTROL`; then `CONTROL_RESUMED`. Sitting it down
     and standing it up again keeps app mode.
+- **Stopping it.** `AgibotAction.STOP_MOTION` to the base module stops the
+  robot, whoever moves it. The bridge drops the arm and head targets, brakes
+  its own walk, and asks for `STAND_DEFAULT` up to 3 times. It then commands
+  nothing (`OPERATOR_TOOK_OVER` with `by`: `stopped`) until `RESUME_CONTROL` or
+  `HAND_OVER`: not a motion ending, stable stand nor a minute of standing. It
+  never asks for damping or zero torque, and asks for nothing when the robot
+  reports it is not upright or in an uninterruptible transition.
+  `AgibotEvent.MOTION_STOPPED` says how it ended: `standing` once the robot
+  reports standing with nothing playing for 0.5 s, else a `reason`
+  (`full_body_motion`, `not_upright`, `refused`, `unconfirmed`, the last two
+  after 8 s). A full-body motion (LinkCraft's `onnx` ones) is left to end unless
+  `stop_full_body_motion: true`, since Agibot documents no way to cut one that
+  is sure to end standing. The log has each change in what the robot reports
+  ("X2 reports ...") and each request with its answer. On the robot, a
+  LinkCraft dance refused stable stand every time (code 109), so the setting
+  did not cut it; the other stops are not tested there. Not an emergency stop.
 - **The remote comes first.** When the remote takes walking (another input
   source but the app), or the mode changes without Solarian asking, the
   bridge stops commanding the arms, head and base and stops switching
@@ -132,7 +148,7 @@ laptop with no robot and no ROS, and the camera sees black.
   `AgibotEvent.OPERATOR_TOOK_OVER` (`by`: `rc`, ... or `mode`). A person
   putting the robot in stable stand (`STAND_DEFAULT`) with the remote or
   app gives Solarian the robot back, as does the robot standing still there
-  for 30 s after their walk, and so does `AgibotAction.RESUME_CONTROL`. So
+  for a minute after their walk, and so does `AgibotAction.RESUME_CONTROL`. So
   standing it up after a boot or damping needs nothing on Solarian's side.
 - **The robot's own animations come first too.** While a preset motion plays
   (a wave or handshake from the app, or one of Agibot's assistant), the
@@ -147,7 +163,9 @@ laptop with no robot and no ROS, and the camera sees black.
   publishes no pose for its walking controller.
 - **Camera.** `X2CameraModule` reads the JPEG streams the SDK publishes, and
   its port names the sensor, e.g. `ros2:rgbd_head_front`. The raw streams are
-  too heavy to cross between the robot's computers.
+  too heavy to cross between the robot's computers. When the stream stops for
+  1 s the module sends black frames and the log says so, and how long it
+  lasted once images come back; the rest of the robot carries on.
 - **Voice.** `backend: agibot-x2` in solarian-voice uses the robot's
   microphones and speaker, and plays the session's voice as one stream that
   `STOP_SPEAKING` cuts off. `backend_options` in `conf/modules/voice.yaml`

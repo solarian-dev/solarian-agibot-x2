@@ -18,7 +18,7 @@ def test_the_base_reports_a_takeover_once_and_resume_reaches_the_bridge(monkeypa
     bridge = X2Bridge(FakeTransport())
     events = []
     monkeypatch.setattr(AgibotBaseModule, "control_step", lambda self: None)
-    monkeypatch.setattr(base, "_bridge", lambda: bridge)
+    monkeypatch.setattr(base, "bridge", lambda: bridge)
     monkeypatch.setattr(base, "emit", lambda event_type, **data: events.append((event_type, data)))
 
     base.control_step()

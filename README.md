@@ -10,10 +10,10 @@ MuJoCo and on the robot, with its head camera, microphones and speaker.
 pip install solarian-agibot-x2
 ```
 
-Or from source, next to `solarian-agibot`:
+Or from source, next to `solarian-agibot`, `solarian-move` and `solarian-voice`:
 
 ```bash
-pip install -e ../solarian-agibot -e .
+pip install -e ../solarian-move -e ../solarian-voice -e ../solarian-agibot -e .
 ```
 
 ## Modules
@@ -53,7 +53,9 @@ class MyX2(Robot):
 ```
 
 `solarian install agibot-x2` seeds the module configs and the arm and head
-poses and gestures from `solarian_agibot_x2/templates/`.
+poses and gestures from `solarian_agibot_x2/templates/`: `conf/skills/move.yaml`
+and `conf/skills/gesture.yaml`, for `MoveSkill` and `GestureSkill` from
+solarian-move.
 
 ## Simulation
 

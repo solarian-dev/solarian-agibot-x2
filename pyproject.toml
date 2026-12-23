@@ -13,7 +13,9 @@ classifiers = ["License :: OSI Approved :: Apache Software License"]
 requires-python = ">=3.10"
 dependencies = [
     "solarian>=0.11.0",
-    "solarian-agibot>=0.2.0",
+    "solarian-agibot>=0.4.0",
+    # GestureSkill and MoveSkill, which the seeded gesture.yaml and move.yaml are for.
+    "solarian-move>=0.2.0",
 ]
 
 [project.optional-dependencies]
@@ -23,11 +25,11 @@ dependencies = [
 # arms' IK come from the models, so the robot needs MuJoCo too.
 hardware = ["solarian[sim]"]
 # The robot's microphones and speaker for solarian-voice (`backend: agibot-x2`).
-voice = ["solarian-voice>=0.2.0"]
+voice = ["solarian-voice>=0.3.0"]
 # Echo cancellation for the raw microphones (`backend_options.input: raw`):
 # WebRTC's audio processing, in LiveKit's wheels (aarch64 Linux included).
 aec = ["livekit>=1.3,<2"]
-dev = ["pytest", "mujoco>=3.2", "solarian-voice>=0.2.0", "livekit>=1.3,<2"]
+dev = ["pytest", "mujoco>=3.2", "solarian-voice>=0.3.0", "livekit>=1.3,<2"]
 
 [build-system]
 requires = ["setuptools>=61.0"]
